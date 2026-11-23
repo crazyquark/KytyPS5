@@ -294,8 +294,10 @@ public:
         if (active || was_recording) state_epoch.fetch_add(1, std::memory_order_relaxed);
         was_recording = active;
     }
+    // (By reference: the wrappers pass a named capture, which a by-value parameter would copy on the GPU thread's
+    // hottest path.)
     template<typename Capture>
-    bool Enqueue(Capture capture) {
+    bool Enqueue(Capture&& capture) {
         if (passive) [[unlikely]] return EnqueuePassive(capture);
         for (int attempt = 0; attempt < 2; ++attempt) {
             WaitForRoom();
@@ -532,6 +534,7 @@ void InvalidateRawState() {
 thread_local uint64_t g_writing_calls = 0; // (the work calls that change memory or images)
 thread_local uint64_t g_sync_calls    = 0; // (and the others: barriers, render pass begins, timestamps)
 thread_local uint64_t g_packets       = 0;
+#include "weave-recording.inc"
 #include "local-vulkan-recording.inc"
 } // namespace
 
@@ -626,6 +629,18 @@ bool EnqueuePacket(ReplayPacket replay, std::span<const Segment> segments,
         writer.Command([owner, copied, count, replay] { replay({copied.data(), count}, original); });
     });
 }
+bool EnqueuePacketCopy(ReplayPacket replay, const Segment& segment, void** copy) {
+    if (!PacketsEnabled() || !replay || (segment.size && !segment.data)) return false;
+    ++g_packets;
+    auto* stream = RecordingStream();
+    return stream->Enqueue([&](Writer& writer) {
+        // (Each attempt's: a retry after an overflow copies again into the next chunk, and the last attempt's stands.
+        // The chunk's own bytes: mutable memory.)
+        const Segment copied {writer.Copy(segment.data, segment.size), segment.size};
+        *copy = const_cast<void*>(copied.data);
+        writer.Command([copied, replay] { replay({&copied, 1}, original); });
+    });
+}
 bool DeferredSubmitEnabled() {
     // (Never on a passive producer: a worker does not submit.)
     return producer && !t_passive && kyty_local_vulkan_recording_mode.load(std::memory_order_relaxed) != 0 &&
@@ -678,4 +693,5 @@ ProducerScope::ProducerScope() {
     producer = std::make_unique<Stream>();
 }
 ProducerScope::~ProducerScope() { producer.reset(); }
+#include "weave-recording-api.inc"
 } // namespace LocalVulkanRecording

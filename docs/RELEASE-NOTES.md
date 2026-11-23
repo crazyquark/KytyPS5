@@ -1,133 +1,88 @@
 ## New in this build
 
-Your precompiled shaders stay valid. On graphics cards with the pixel interlock, precompiling once more brings the
-decal fix below (only those shaders are compiled again).
+Your precompiled shaders stay valid.
 
-- **Overlapping decals: the flickering square holes are fixed** (#341, #315): the candle wax in the Nexus and the marks
-  at the foot of 1-3's walls showed holes of 2x2 pixels, different every frame. The game's decals read the surface data
-  under them and write it back, one decal after another. The PS5 keeps them in order for each pixel, but a PC graphics
-  card ran several at once, so a decal could overwrite the one before it. On cards with the pixel interlock (NVIDIA,
-  Intel, and AMD on Linux with RADV) these shaders now run in pixel order, as on the PS5. No measurable cost (RTX 5090
-  at the 120 Hz cap, without -> with: 1-1 66.8 -> 68.9 fps, Latria 73.9 -> 74.0, the 1-1 arena 113.1 -> 113.7; RX 9070 XT
-  on Linux 60.0 -> 59.6).
-  - **If you have already precompiled:** press Precompile on the launcher's Shaders page once more. Only the decal
-    pipelines are compiled again; until then the game runs exactly as before. A new install gets the fix with its
-    first precompile. `-Set KYTY_PIXEL_INTERLOCK=1` turns it on without a precompile; each decal shader then compiles
-    the first time it appears, with a short stutter.
-  - **AMD on Windows:** the driver has no pixel interlock. `-Set KYTY_DRAW_READ_AFTER_WRITE=1` is still the workaround
-    (each decal waits for the one before; it costs frame rate where there are hundreds of decals).
-  - `-Set KYTY_PIXEL_INTERLOCK=0` turns the fix off.
-- **HDR: highlights fitted to your display** (PR #350, credit @Mustard-Tiger): at the game's default brightness its HDR
-  highlights reach 2,500–3,000 nits, and a monitor clips everything above its own peak, so their detail was lost. With
-  HDR on, the brightest part is now compressed into the display's peak (the BT.2390 curve, colours kept); darker and
-  middle tones stay as they were. Windows supplies the display's peak (from the monitor, or from the Windows HDR
-  Calibration app once you have run it). `-HdrMaxNits` sets the peak by hand; `-HdrSourceNits 0` brings back the old
-  clipping. SDR is unchanged.
-- **Less memory:** the emulator no longer keeps data it never reads again: the shader prefetch's pipeline recipes, a
-  second copy of the warmup recording, an 8 MiB read window on every game thread that once read a large file from a
-  .zar, the system font files (now read in place), a second copy of the ~224,000 file paths the game looks up, and the
-  shader translator's work buffers once it is idle. At the start of 1-1 with the 16 GB PC settings (simulated, RTX
-  5090), the emulator's heap is about 0.4 GB smaller and its working set about 0.45 GB smaller than in v20261117. The
-  frame rate is the same.
-- **A rare ordering gap closed** (credit @CarpetHead, who found it while reviewing the code for #349): a copy the game
-  asks the GPU for (made on the CPU here) could change bytes that earlier work still had to upload, so that work used
-  the new bytes instead of the old. Such work now finishes before the copy. No visible case is known; no cost measured.
-- **Linux: GPU fault reports name the memory at the faulting address** (PR #353, credit @Bios2000): when the GPU faults
-  (the game closes with "device lost"), the log now lists what was bound last at the faulting address, from the
-  driver's own reports (RADV; `-Set KYTY_FAULT_BINDINGS=1` with other drivers). This is to track down #314.
-- **Thanks** to @Bios2000 for the RADV tests and the fault report, @Mustard-Tiger for the HDR work, @CarpetHead for
-  spotting the copy gap, and @zezoman and @robbely for the decal reports.
+- **Stream water no longer goes spiky after Continue** (PR #374, credit @CarpetHead): after quitting to the title and
+  Continue, the water over a stream bed in the tutorial sometimes showed a jagged, spiked sheet (about 1 reload in 4).
+  An old texture of the previous load stayed at the address of the water simulation's state, and the emulator handed
+  it to the simulation in the wrong format, so the simulation started from that texture's bytes. Such an image is now
+  replaced by a fresh one. `-Set KYTY_BLOCK_CLASS_OVERLAP_REPLACE=0` turns it off.
+- **Parallel translation (mode 4) in the launchers** (PR #377, credit @CarpetHead): the Experimental page has
+  "Parallel translation (mode 4)", off by default. It is offered only where the emulator would run it (28 GB of RAM or
+  more and at least 9 logical CPUs on the performance cores); elsewhere the reason shows in its place. Mode 4 also
+  holds about 0.5 GB less memory than before, about 2.2 GB more than the default mode. Feedback: issue #335.
+- **Mode 4 with frame generation is faster** (#378): with DLSS or FSR frame generation on, mode 4's workers left every
+  G-buffer draw to the render thread (about 30 a frame), which then drew them itself. Now they leave only the first of
+  each batch, the one frame generation reads the camera from. In a test at Boletaria 1-1 the render thread's time on
+  those draws fell from 6-8 to 2-3 ms a frame. The default mode is unchanged.
+- **The weave (`KYTY_WEAVE=1`, experimental), a second parallel path by @DevList1454** (PR #358): worker threads
+  translate the game's draws ahead and the render thread weaves their work back in order, for PCs where the render
+  thread limits the frame rate. It holds about 200 MB more memory (mode 4: about 2.2 GB). It needs at least 10 logical
+  CPUs on the performance cores (`KYTY_WEAVE_WORKERS` lifts that check), the scout, and mode 4 off; otherwise it stays
+  off and the log says so. On the author's Ryzen 7 9700X it was 3-17 % faster than mode 4 at three spots; on an 8-core
+  Linux PC an earlier version was slower than the default mode. docs/WEAVE.md has the details. The default mode is
+  unchanged.
+- **Freed memory: the delayed copy back is exact to the byte** (PR #379, credit @CarpetHead): a follow-up to
+  v20261121's change for #368. If the game reused a freed block quickly, the delayed copy could in rare cases put old
+  bytes over ones the game had just written. Not seen in play. `-Set KYTY_FREED_READBACK_BYTE_GATE=0` turns it off.
+- **Linux launcher: the inventory's page-switch marks too** (PR #376, credit @Bipboop-beep): with Keyboard and mouse
+  prompts on, the Linux launcher now relabels the square and triangle marks as well, as the Windows launcher does since
+  v20261121.
+- **Russian in the Windows launcher** (PR #381, credit @rigeri1): Advanced > Launcher language > Русский (Auto picks it
+  on a Russian Windows). The keyboard controls editor is still in English.
+- **Thanks** to @Silentfan86 for the precise #378 report, @maajin123 for the logs, and @CarpetHead, @DevList1454,
+  @Bipboop-beep and @rigeri1 for their PRs.
 
-## New in v20261117
+## New in v20261121
 
-Your precompiled shaders stay valid: the shader translation is the same as in v20261116.
+Your precompiled shaders stay valid.
 
-- **Malwarebytes no longer flags the launcher** (#346, PR #348, credit @DevList1454): its machine-learning check
-  reported every `KytyLauncher.exe` since v20261105 as "MachineLearning/Anomalous". It reacted to compressed image data
-  inside the exe (the keyboard prompt textures), which a program unpacks and writes like a dropper would. They are
-  stored uncompressed now; the launcher works the same, and the exe is 3.3 MB instead of 0.35 MB (the download barely
-  changes).
-- **Parallel translation (`KYTY_SPECULATE=4`, experimental)**, a round by @CarpetHead (PR #342):
-  - crossing into a new area stutters much less: in a fixed 18 s run across an area boundary in 1-3 (6 runs each, RTX
-    5090), the ten frames after the crossing spent 139 -> 77 ms above the calm frame time, and the crossing frame took
-    66 -> 55 ms. The commit of a translation now finishes more of its own work instead of stopping, its checks are
-    exact, and the game's memory calls at a crossing no longer wait on the GPU thread.
-  - with "Up to 120 fps" on, 13–29% of the frames at 5-1 were held to two refreshes (a frame a worker translated was not
-    marked as the 3D view); now none are.
-  - about a quarter of the boots had a storm of write faults (one page faulting every frame, about 3 fps lost per 100
-    faults a frame); it no longer happens in this mode.
-  - the write guard's wait for a written label no longer takes its lock over and over, which could hold up the upload
-    worker that releases the label (seen as frames of 40–280 ms waiting for uploads in some test runs; they did not
-    come back in the later runs with or without the change, so this one is unmeasured).
-  - Linux (PR #345, credit @Bios2000): after a load step the game could crawl at about 5 fps or freeze. A page the write
-    guard had protected was left without access and without an owner; this was also the cause of #289.
-  - the default mode runs as before: everything above is off there.
-- **Linux: NVMe power saving** (#343, credit @Bipboop-beep): if the game stalls for up to seconds at a time while it
-  loads textures, with the SSD busy but reading little, the drive's power saving (APST) may be waking it too slowly. The
-  package README now names the kernel parameter that turns it off (`nvme_core.default_ps_max_latency_us=0`).
-- **Performance profile retrained** on the new code, so the default mode keeps its speed (RTX 5090, 120 Hz cap): the
-  1-1 start 68.0 fps against 66.1 before this round, the 1-1 arena 114.6 against 112.9 with the old profile, Latria the
-  same.
-- **Thanks** to @CarpetHead for the parallel translation round, @Bios2000 for the Linux runs that found the write guard
-  bug, @DevList1454 for tracking down the Malwarebytes flag, @Bipboop-beep for the NVMe measurements, and @Osbrin for
-  the report.
+- **Fewer hitches when the game frees memory** (#368): when the game gives back a block of memory the graphics card
+  had written, the emulator copied those bytes back at once and waited for the graphics card first. In a player's log
+  that took up to 11 ms in one go, about 0.1 s every 30 s, most of it at area loads. The copy now runs without the wait,
+  and the bytes go back into game memory a moment later, while the emulator's render thread has nothing else to do;
+  anything that touches that memory in between finds it as before. On 10 minutes of travel through every world, the
+  render thread's time at frees went from 0.79 s to 0.16 s. `-Set KYTY_FREED_READBACK_ASYNC=0` brings back the old way.
+- **No dark slabs in the distance after Continue** (PR #373, credit @CarpetHead): after quitting to the title and
+  Continue, the far field showed dark hard-edged slabs over water and ground. The game builds its occlusion culling
+  from a depth surface it fast-clears every frame; the emulator applied that clear only when the surface was next drawn
+  into, so a reload culled with the previous load's occluders. The clear is now applied before the surface is read, as
+  on the PS5. `-Set KYTY_SAMPLE_PENDING_HTILE_CLEAR=0` turns it off.
+- **Linux, Mesa 26.3: no crash right after the world loads** (PR #370, credit @Bios2000): RADV in Mesa 26.3 crashed at
+  the first depth-writing draw, in every mode. The emulator now turns on the driver feature RADV needs for it (on RADV
+  only; other drivers are unaffected).
+- **Keyboard prompts: the inventory's page-switch marks too** (PR #372, credit @shanedirksen, Windows launcher): with
+  Keyboard and mouse prompts on, the square and triangle marks at the bottom of the inventory and status panels show
+  your keys. The launcher writes them into the game's UI sheet in place and puts the original bytes back when you turn
+  the option off; a sheet it doesn't recognise is left alone.
+- **Parallel translation (`KYTY_SPECULATE=4`, experimental), round 3 by @CarpetHead** (PR #364): area crossings are
+  shorter (the 1-3 crossing frame ~63 -> 46-51 ms on the author's PC) with fewer long frames, through more of the table
+  work done by the workers and a new upload pipe, whose copy threads take only the cores the CPU has left (none on an
+  8-core CPU); a worker that met an image replaced during an area load no longer ends the game (1 of 17 boots on
+  Linux). The default mode is unchanged.
+- **Thanks** to @Ludicrance for the screenshots and logs, @CarpetHead, @Bios2000 and @shanedirksen for their PRs, and
+  @Bios2000 for the Linux tests of #364.
 
 ## 本版本的变化
 
-已有的预编译着色器继续有效。在支持像素互锁（pixel interlock）的显卡上，再预编译一次即可获得下面的贴花修复（只会重新编译
-这部分着色器）。
+已预编译的着色器依然有效。
 
-- **重叠贴花的闪烁方块修复了**（#341、#315）：Nexus 的蜡烛蜡油、1-3 墙脚的痕迹上会出现 2x2 像素的小洞，每帧位置都不同。
-  游戏的贴花会读取下方的表面数据再写回去，一个接一个地画。PS5 对每个像素按顺序执行，而 PC 显卡会同时执行好几个，于是
-  后一个贴花可能覆盖前一个的结果。在支持像素互锁的显卡上（NVIDIA、Intel，以及 Linux 上使用 RADV 的 AMD），这些着色器
-  现在按像素顺序执行，和 PS5 一样。没有可测的性能开销（RTX 5090，120 Hz 上限，关闭 -> 开启：1-1 66.8 -> 68.9 fps，
-  Latria 73.9 -> 74.0，1-1 竞技场 113.1 -> 113.7；Linux 上 RX 9070 XT 60.0 -> 59.6）。
-  - **已经预编译过的：** 在启动器的"着色器"页再点一次"预编译"。只会重新编译贴花相关的管线；在此之前游戏和以前完全一样。
-    新安装的在第一次预编译时就会带上这个修复。`-Set KYTY_PIXEL_INTERLOCK=1` 不预编译也能开启，之后每个贴花着色器第一次
-    出现时会编译一次，有短暂卡顿。
-  - **Windows 上的 AMD 显卡：** 驱动没有像素互锁，仍可用 `-Set KYTY_DRAW_READ_AFTER_WRITE=1` 规避（每个贴花等前一个画完，
-    贴花很多的地方会掉帧）。
-  - `-Set KYTY_PIXEL_INTERLOCK=0` 关闭这个修复。
-- **HDR：高光按显示器亮度压缩**（PR #350，感谢 @Mustard-Tiger）：游戏默认亮度下 HDR 高光可达 2500–3000 尼特，而显示器会
-  把超过自身峰值的部分全部截掉，高光细节因此丢失。开启 HDR 时，现在会把最亮的部分压缩到显示器的峰值以内（BT.2390 曲线，
-  保持色彩），暗部和中间调不变。显示器的峰值由 Windows 提供（来自显示器本身，或运行过 Windows HDR 校准应用后的数值）。
-  `-HdrMaxNits` 可手动指定峰值，`-HdrSourceNits 0` 恢复旧的截断方式。SDR 不受影响。
-- **内存占用更少：** 模拟器不再保留之后用不到的数据：着色器预取的管线配方、预热录制的第二份拷贝、每个从 .zar 读过大文件
-  的游戏线程各自保留的 8 MiB 读取窗口、系统字体文件（现在直接映射读取）、游戏查找的约 22.4 万个文件路径的第二份拷贝，
-  以及着色器翻译器空闲后的工作缓冲。在 1-1 起点按 16 GB 电脑的设置测试（模拟，RTX 5090）：和 v20261117 相比，模拟器的
-  堆内存少约 0.4 GB，工作集少约 0.45 GB。帧率不变。
-- **修复一个罕见的顺序问题**（感谢 @CarpetHead 在 #349 中审阅代码时发现）：游戏交给 GPU 的复制（这里在 CPU 上完成）可能
-  改写之前的工作还没上传的数据，那份工作就会用到新数据而不是旧数据。现在这些工作会在复制之前完成。目前没有已知的可见
-  问题，也没有测到开销。
-- **Linux：GPU 故障报告会写出故障地址上的内存**（PR #353，感谢 @Bios2000）：GPU 出错（游戏以 "device lost" 结束）时，
-  日志现在会根据驱动自己的报告，列出故障地址上最后绑定的内存（RADV；其他驱动用 `-Set KYTY_FAULT_BINDINGS=1`）。用于排查
-  #314。
-- **感谢** @Bios2000 的 RADV 测试和故障报告功能，@Mustard-Tiger 的 HDR 改进，@CarpetHead 发现的复制问题，以及 @zezoman
-  和 @robbely 的贴花报告。
+- **“继续游戏”后溪水不再变成尖刺状**（PR #374，感谢 @CarpetHead）：退回标题再“继续游戏”后，教学关溪床上的水面有时会变成参差的尖刺面（约每 4 次重新读档出现 1 次）。上一次读档留下的旧纹理还登记在水面模拟状态的地址上，模拟器把它用错误的格式交给了水面模拟，模拟于是从这张纹理的数据开始。现在遇到这种情况会换成一张新的图像。`-Set KYTY_BLOCK_CLASS_OVERLAP_REPLACE=0` 可关闭。
+- **启动器加入“并行转译（模式 4）”**（PR #377，感谢 @CarpetHead）：“实验性”页面新增这个开关，默认关闭。只在模拟器会启用它的电脑上可选（内存 28 GB 及以上，性能核上至少 9 个逻辑 CPU），其他电脑上会显示原因。模式 4 的内存占用也比以前少约 0.5 GB，比默认模式多约 2.2 GB。反馈：issue #335。
+- **模式 4 配合插帧更快了**（#378）：开启 DLSS 或 FSR 插帧时，模式 4 的工作线程以前把每个 G-buffer 绘制都交回渲染线程（每帧约 30 个），由渲染线程自己再画一遍。现在每批只交回第一个，也就是插帧读取相机参数的那一个。在波雷塔利亚 1-1 的测试中，渲染线程花在这些绘制上的时间从每帧 6-8 毫秒降到 2-3 毫秒。默认模式不变。
+- **编织（`KYTY_WEAVE=1`，实验功能），@DevList1454 的第二种并行方式**（PR #358）：工作线程提前翻译游戏的绘制，渲染线程再按原顺序把结果织回去，适合渲染线程限制帧率的电脑。它多占用约 200 MB 内存（模式 4 约 2.2 GB）。需要性能核上至少 10 个逻辑 CPU（`KYTY_WEAVE_WORKERS` 可跳过这项检查）、scout 开启并且没开模式 4，否则保持关闭并在日志里说明。在作者的 Ryzen 7 9700X 上，三个地点比模式 4 快 3%-17%；在一台 8 核 Linux 电脑上，早先的版本比默认模式慢。详见 docs/WEAVE.md。默认模式不变。
+- **释放内存的延迟写回精确到字节**（PR #379，感谢 @CarpetHead）：v20261121 针对 #368 改动的后续。如果游戏很快重新使用刚释放的内存，延迟写回在极少数情况下可能用旧数据覆盖游戏刚写入的数据。实际游玩中没有观察到。`-Set KYTY_FREED_READBACK_BYTE_GATE=0` 可关闭。
+- **Linux 启动器：物品栏的翻页标记也换成按键了**（PR #376，感谢 @Bipboop-beep）：开启“键盘鼠标提示”后，Linux 启动器现在也会改写方块、三角翻页标记，和 v20261121 起的 Windows 启动器一样。
+- **Windows 启动器支持俄语**（PR #381，感谢 @rigeri1）：高级 > 启动器语言 > Русский（俄语 Windows 上“自动”会选它）。键位编辑器暂时还是英文。
+- **感谢** @Silentfan86 对 #378 的精确报告，@maajin123 提供的日志，以及 @CarpetHead、@DevList1454、@Bipboop-beep 和 @rigeri1 的 PR。
 
-## v20261117 的变化
+## v20261121 的变化
 
-已有的预编译着色器继续有效：着色器翻译结果和 v20261116 相同。
+已预编译的着色器依然有效。
 
-- **Malwarebytes 不再误报启动器**（#346，PR #348，感谢 @DevList1454）：从 v20261105 起，Malwarebytes 的机器学习检测
-  把每个版本的 `KytyLauncher.exe` 都报为 "MachineLearning/Anomalous"。触发它的是 exe 里压缩存放的图片数据（键位提示
-  贴图）：程序把一段压缩数据解开再写到磁盘，看起来像是释放器。现在这些贴图不再压缩存放；启动器功能不变，exe 从 0.35 MB
-  变成 3.3 MB（下载包大小几乎不变）。
-- **并行翻译（`KYTY_SPECULATE=4`，实验功能）**，@CarpetHead 的一轮改进（PR #342）：
-  - 进入新区域时的卡顿明显减少：在 1-3 跨越区域边界的固定 18 秒路线上（每边 6 次，RTX 5090），跨越后 10 帧比平稳帧多出的
-    总时间 139 -> 77 ms，跨越那一帧 66 -> 55 ms。翻译的提交现在会把更多工作自己做完而不是中途停下，检查改为精确判断，
-    跨越时游戏的内存调用也不再等待 GPU 线程。
-  - 开启"最高 120 帧"时，5-1 有 13–29% 的帧被压到两个刷新周期（工作线程翻译的那一帧没有被标记为 3D 画面）；现在没有了。
-  - 大约四分之一的启动会出现写入异常风暴（同一页每帧都触发异常，每帧每 100 次异常约损失 3 fps）；这个模式下不再出现。
-  - 写保护在等待已写入的标签时不再反复加锁，以前这可能拖住负责解除标签保护的上传线程（部分测试运行中出现过 40–280 ms
-    等待上传的帧；之后的运行中无论有没有这项改动都没有再出现，所以这一项没有测量数字）。
-  - Linux（PR #345，感谢 @Bios2000）：读图的某一步之后，游戏可能只有约 5 fps 或直接卡住：写保护保护过的某一页被留成了
-    不可访问且没有任何组件负责恢复；这也是 #289 的原因。
-  - 默认模式不受影响：以上改动在默认模式下都不生效。
-- **Linux：NVMe 节能**（#343，感谢 @Bipboop-beep）：如果读贴图时游戏一次卡顿最长达数秒，而硬盘很忙却几乎没读多少数据，
-  可能是硬盘的节能功能（APST）唤醒太慢。Linux 包的 README 里现在写了关闭它的内核参数
-  （`nvme_core.default_ps_max_latency_us=0`）。
-- **重新训练了性能配置文件（PGO）**，适配新代码，默认模式保持原来的速度（RTX 5090，120 Hz 上限）：1-1 起点 68.0 fps，
-  这一轮改动之前是 66.1；1-1 竞技场 114.6，旧配置文件下是 112.9；Latria 不变。
-- **感谢** @CarpetHead 的并行翻译改进，@Bios2000 在 Linux 上的测试找出了写保护的问题，@DevList1454 查明了 Malwarebytes
-  误报的原因，@Bipboop-beep 提供了 NVMe 的测量数据，以及 @Osbrin 的报告。
+- **游戏释放内存时的卡顿更少了**（#368）：游戏归还一块显卡写过的内存时，模拟器以前会立刻把这些数据拷回来，而且要先等显卡做完。一位玩家的日志里单次最长 11 毫秒，每 30 秒累计约 0.1 秒，大多发生在读图时。现在拷贝不再等待，数据稍后在模拟器的渲染线程空闲时写回游戏内存；在此之前访问这块内存，看到的数据和以前一样。在 6 个世界之间往返 10 分钟，渲染线程花在释放上的时间从 0.79 秒降到 0.16 秒。`-Set KYTY_FREED_READBACK_ASYNC=0` 恢复旧的做法。
+- **“继续游戏”后远景不再出现黑色块**（PR #373，感谢 @CarpetHead）：退回标题再“继续游戏”后，远处的水面和地面会出现边缘生硬的黑色块。游戏用一张每帧快速清除的深度图来做遮挡剔除，模拟器以前要等下次往这张图上画东西时才执行清除，于是重新读档后会拿上一次读档时的遮挡物来剔除。现在会在读取这张图之前先执行清除，和 PS5 一致。`-Set KYTY_SAMPLE_PENDING_HTILE_CLEAR=0` 可关闭。
+- **Linux 上 Mesa 26.3：进入世界后不再崩溃**（PR #370，感谢 @Bios2000）：Mesa 26.3 的 RADV 在第一次写深度的绘制时崩溃，所有模式都会。模拟器现在开启 RADV 这里需要的驱动功能（只在 RADV 上开启，其他驱动不受影响）。
+- **键盘提示：物品栏的翻页标记也换成按键了**（PR #372，感谢 @shanedirksen，Windows 启动器）：开启“键盘鼠标提示”后，物品栏和状态栏底部的方块、三角翻页标记也会显示你的按键。启动器直接改写游戏 UI 贴图里的这两处，关闭选项时还原原始数据；遇到认不出的贴图文件则不动它。
+- **并行翻译（`KYTY_SPECULATE=4`，实验功能），@CarpetHead 的第三轮改进**（PR #364）：区域切换时的长帧更短更少（作者电脑上 1-3 切换帧约 63 -> 46-51 毫秒），因为更多的表格工作交给了工作线程，并新增了上传管线，其拷贝线程只使用 CPU 剩余的核心（8 核 CPU 上为 0）；工作线程在读图时遇到被替换的图像不会再导致游戏退出（Linux 上 17 次启动中出现 1 次）。默认模式不变。
+- **感谢** @Ludicrance 的截图和日志，@CarpetHead、@Bios2000 和 @shanedirksen 的 PR，以及 @Bios2000 在 Linux 上测试 #364。

@@ -44,7 +44,9 @@
 #include "speculation-state.h"
 #include "xpr-capture.h"
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
+#include "graphics/host_gpu/renderer/demonsSouls.h"
 #include "vulkan-recording.h"
+#include "weave-parcel.h"
 #endif
 
 #include <algorithm>
@@ -52,14 +54,17 @@
 #include <atomic>
 #include <bit>
 #include <x86intrin.h>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -84,6 +89,13 @@ static thread_local Pm4Execution*     g_current_execution = nullptr;
 static thread_local bool              g_gpu_mutex_owned   = false;
 static thread_local bool              g_gpu_thread        = false;
 static thread_local GuestGpu*         g_gpu_state         = nullptr;
+// KYTY_SPECULATE=4: the WAIT_REG_MEM the GPU thread's last unsatisfied wait suspended at (size 0: none); taken when its
+// submission is requeued (GuestGpu::ThreadRun).
+struct FailedWaitWords {
+	uint64_t serial = 0, address = 0, reference = 0, mask = 0;
+	uint32_t function = 0, size = 0;
+};
+static thread_local FailedWaitWords g_failed_wait;
 static thread_local BufferCache*      g_gpu_buffers       = nullptr; // (the GPU thread's: spec_label_cpu_backing)
 
 struct DrawIndirectArgs {
@@ -594,7 +606,7 @@ void CommandProcessor::SkipSuspendedPacket(Pm4Execution& execution) {
 	execution.m_made_progress = true;
 }
 
-bool CommandProcessor::SameDrawState(const CommandProcessor& other) const {
+bool CommandProcessor::SameDrawState(const CommandProcessorState& other) const {
 	return m_context_state_pushed == other.m_context_state_pushed && m_user_data_marker == other.m_user_data_marker &&
 	       m_index_type_and_size == other.m_index_type_and_size && m_index_buffer_size == other.m_index_buffer_size &&
 	       m_index_base_addr == other.m_index_base_addr &&
@@ -648,7 +660,7 @@ static bool StatePassPredicationReads(const uint32_t* packet) {
 	return ((flags >> 16u) & 0x7u) != 0;
 }
 
-bool CommandProcessor::SameState(const CommandProcessor& other) const {
+bool CommandProcessor::SameState(const CommandProcessorState& other) const {
 	// KYTY_SPEC_START_INSTANCE_FREE (live spec_start_instance_free, on by default under KYTY_SPECULATE=4): not the
 	// start-instance user SGPR (HW::Shader::
 	// SameButStartInstance): a draw's hole sets it where the state pass, which passes draws over, does not, and a chunk's
@@ -663,32 +675,37 @@ bool CommandProcessor::SameState(const CommandProcessor& other) const {
 	       m_ucfg == other.m_ucfg && same_sh && SameDrawState(other);
 }
 
-void CommandProcessor::CopyStateFrom(const CommandProcessor& other, bool const_ram) {
-	m_draw_run_skip                    = other.m_draw_run_skip;
-	m_ctx                              = other.m_ctx;
-	m_saved_ctx                        = other.m_saved_ctx;
-	m_context_state_pushed             = other.m_context_state_pushed;
-	m_ucfg                             = other.m_ucfg;
-	m_sh_ctx                           = other.m_sh_ctx;
-	m_user_data_marker                 = other.m_user_data_marker;
-	m_index_type_and_size              = other.m_index_type_and_size;
-	m_index_buffer_size                = other.m_index_buffer_size;
-	m_index_base_addr                  = other.m_index_base_addr;
-	m_draw_indirect_args_base_addr     = other.m_draw_indirect_args_base_addr;
-	m_dispatch_indirect_args_base_addr = other.m_dispatch_indirect_args_base_addr;
-	m_num_instances                    = other.m_num_instances;
-	m_de_count                         = other.m_de_count;
-	m_ce_count                         = other.m_ce_count;
-	m_ce_complete                      = other.m_ce_complete;
-	if (const_ram) {
-		std::memcpy(m_const_ram, other.m_const_ram,
-		            size_t {std::max(m_const_ram_used, other.m_const_ram_used)} * sizeof(uint32_t));
-		m_const_ram_used = other.m_const_ram_used;
-	}
-	m_flip                        = other.m_flip;
-	m_submit_id                   = other.m_submit_id;
-	m_synthetic_occlusion_counter = other.m_synthetic_occlusion_counter;
-	m_predicate_skip              = other.m_predicate_skip;
+// Every member of CommandProcessorState (commandProcessor.h), in its order: a list kept by hand in step with that struct's.
+template <typename To, typename From>
+void CommandProcessor::CopyStateParts(To& to, const From& from) {
+	to.m_draw_run_skip                    = from.m_draw_run_skip;
+	to.m_ctx                              = from.m_ctx;
+	to.m_saved_ctx                        = from.m_saved_ctx;
+	to.m_context_state_pushed             = from.m_context_state_pushed;
+	to.m_ucfg                             = from.m_ucfg;
+	to.m_sh_ctx                           = from.m_sh_ctx;
+	to.m_user_data_marker                 = from.m_user_data_marker;
+	to.m_index_type_and_size              = from.m_index_type_and_size;
+	to.m_index_buffer_size                = from.m_index_buffer_size;
+	to.m_index_base_addr                  = from.m_index_base_addr;
+	to.m_draw_indirect_args_base_addr     = from.m_draw_indirect_args_base_addr;
+	to.m_dispatch_indirect_args_base_addr = from.m_dispatch_indirect_args_base_addr;
+	to.m_num_instances                    = from.m_num_instances;
+	to.m_de_count                         = from.m_de_count;
+	to.m_ce_count                         = from.m_ce_count;
+	to.m_ce_complete                      = from.m_ce_complete;
+	to.m_flip                             = from.m_flip;
+	to.m_submit_id                        = from.m_submit_id;
+	to.m_synthetic_occlusion_counter      = from.m_synthetic_occlusion_counter;
+	to.m_predicate_skip                   = from.m_predicate_skip;
+}
+
+void CommandProcessor::SaveStateTo(CommandProcessorState& state) const {
+	CopyStateParts(state, *this);
+}
+
+void CommandProcessor::CopyStateFrom(const CommandProcessorState& state) {
+	CopyStateParts(*this, state);
 }
 
 void CommandProcessor::ApplyContextStateOperation(ContextStateOperation operation) {
@@ -927,7 +944,7 @@ static bool GuardedWrite(void* dst, const void* src, uint32_t size) {
 		}
 	}
 	for (uint64_t page = first; page < end; page += WriteGuard::Page)
-		(void)worker.PushCall(LiftGuardCall, nullptr, page, token, 0, 1);
+		(void)worker.PushCall(LiftGuardCall, nullptr, page, token, 0, 1, AsyncUpload::Worker::JobKind::Lift);
 	worker.Kick();
 	const bool written = armed && WriteGuardedBacking(address, bytes.data(), size);
 	// (Not written: the caller's drain waits for the lifts too, then writes through the guest mapping.)
@@ -977,7 +994,7 @@ size_t CommitGuardedWriteRun(const uint64_t* addresses, const uint64_t* values, 
 		token = WriteGuard::NextToken();
 		armed = WriteGuard::Arm(page, token);
 	}
-	(void)worker.PushCall(LiftGuardCall, nullptr, page, token, 0, 1);
+	(void)worker.PushCall(LiftGuardCall, nullptr, page, token, 0, 1, AsyncUpload::Worker::JobKind::Lift);
 	worker.Kick();
 	if (!armed) return 0;
 	size_t written = 0;
@@ -994,6 +1011,16 @@ size_t CommitGuardedWriteRun(const uint64_t* addresses, const uint64_t* values, 
 bool CommitGuardedWrite(void* dst, const void* src, uint32_t size) {
 	if (!GuardedWrite(dst, src, size)) return false;
 	if (Scout::Running()) Scout::NoteWrite(dst, size, src); // (the scout sees a guarded write as an unguarded one)
+	return true;
+}
+
+// A run of a commit's processor copy (speculation.cpp, GuardedCopy), its destination pages guarded as a label's are
+// (GuardedWrite: DrainRange over the run, the pages armed, the lift jobs behind the pending ones, the bytes through the
+// backing view); the scout told of it as of the copy's other writes (CopyGuestMemory: NoteHostWrite). False: nothing
+// written that the caller's drain does not order (GuardedWrite).
+bool CommitGuardedCopyWrite(void* dst, const void* src, uint32_t size) {
+	if (!GuardedWrite(dst, src, size)) return false;
+	if (Scout::Running()) Scout::NoteHostWrite(reinterpret_cast<uint64_t>(dst), size);
 	return true;
 }
 
@@ -1030,7 +1057,11 @@ static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
 				parts.Find(reinterpret_cast<uint64_t>(dst), src, size);
 			else
 				parts.address = reinterpret_cast<uint64_t>(dst), parts.size = size;
-			std::memcpy(dst, src, size);
+			// (KYTY_SPEC_LABEL_KNOWN_WRITER: into watched pages through the backing view, the watch kept,
+			// BufferCache::WriteGuestKnownWriter; else, and with it off, through the guest's view.)
+			if (g_gpu_buffers == nullptr ||
+			    !g_gpu_buffers->WriteGuestKnownWriter(reinterpret_cast<uint64_t>(dst), src, size, /*source_in_guest=*/true))
+				std::memcpy(dst, src, size);
 			parts.Note();
 			if (Scout::Running()) Scout::NoteWrite(dst, size); // (as upstream: the unguarded write)
 		}
@@ -1099,12 +1130,38 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 
 	(void)poll;
 	BreakComputeChain();
-	const T value = ReadGuestMemory(addr);
+	const auto* const reader       = Spec::Current();
+	const size_t      chain_before = reader != nullptr ? reader->chain_reads.size() : 0;
+	const T           value        = ReadGuestMemory(addr);
 	// (A speculation's, satisfied by what memory holds: satisfied at its commit too, Spec::WaitCheck. By its pending
-	// writes: they come first; by a previous speculation's: its chain reads.)
-	if (auto* spec = Spec::Current(); spec != nullptr && TestWaitRegMemValue(value, ref, mask, func) &&
-	                                  !spec->JournalIntersects(reinterpret_cast<uint64_t>(addr), sizeof(T)))
-		spec->waits.push_back({reinterpret_cast<uint64_t>(addr), ref, mask, func, static_cast<uint32_t>(sizeof(T))});
+	// writes: they come first; by a previous speculation's: its chain reads. Each word by what gave it: its own pending
+	// writes when they are over it (ReadWord reads them first), a previous speculation's when the read noted a chain
+	// read of it, else memory (a chain unlinked since it began included). Some words of each (a 64-bit wait with one
+	// word pending): each word memory gave is checked equal at the commit, where memory holds it as the wait read it
+	// (no write of the segment is pending over it).)
+	if (auto* spec = Spec::Current(); spec != nullptr && TestWaitRegMemValue(value, ref, mask, func)) {
+		constexpr uint32_t count = sizeof(T) / 4;
+		const auto         at    = reinterpret_cast<uint64_t>(addr);
+		uint32_t           words[count];
+		std::memcpy(words, &value, sizeof(T));
+		bool     memory[count];
+		uint32_t from_memory = 0;
+		for (uint32_t i = 0; i < count; ++i) {
+			const uint64_t word    = at + 4ull * i;
+			bool           pending = spec->journal_set.Intersects(word, 4);
+			for (size_t k = chain_before; !pending && k < spec->chain_reads.size(); ++k)
+				pending = spec->chain_reads[k].address == word;
+			memory[i] = !pending;
+			from_memory += pending ? 0 : 1;
+		}
+		if (from_memory == count)
+			spec->waits.push_back({at, ref, mask, func, static_cast<uint32_t>(sizeof(T))});
+		else if (from_memory == 0)
+			++spec->covered_waits; // (no WaitCheck: a segment holding it is not run as a hole, SegmentAsHole)
+		else
+			for (uint32_t i = 0; i < count; ++i)
+				if (memory[i]) spec->waits.push_back({at + 4ull * i, words[i], 0xffffffffu, 3u, 4u});
+	}
 	if (!TestWaitRegMemValue(value, ref, mask, func)) {
 		// A speculation's: a hole on a label the processor writes (the commit waits there; what work of the GPU queues
 		// writes before the label is checked against what the speculation read). On memory only the CPU writes it
@@ -1117,6 +1174,10 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		LiveTrace::Event(LiveTrace::FrontSuspend, reinterpret_cast<uint64_t>(addr),
 		                 (static_cast<uint64_t>(value) << 32u) | static_cast<uint32_t>(ref));
 		SuspendPm4();
+		// (KYTY_SPECULATE=4: kept for the queue selection's re-test, GuestGpu::RetestBlockedFronts.)
+		if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4) [[unlikely]]
+			g_failed_wait = {0, reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(ref), static_cast<uint64_t>(mask), func,
+			                 static_cast<uint32_t>(sizeof(T))};
 	} else if (Spec::Current() == nullptr) { // (a speculation's commit publishes them)
 		BdaDirtyRegions::Publish();
 		// KYTY_SCOUT=2: a wait the scout passes, on a word another writer changed (Scout::CheckWait).
@@ -1251,6 +1312,14 @@ void GuestGpu::Enqueue(Submission submission) {
 		submission.scout_sequence = ++m_scout_sequence;
 		Scout::Feed(submission.scout_sequence, submission.commands, !submission.constant_commands.empty(),
 		            submission.reset_processor || m_scout_reset);
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+		// (The weave's reader is fed as the scout is, with the reset a flip preparation carries, while KYTY_SPECULATE
+		// is 0: weave-reader.inc.)
+		if (Weave::Enabled() && kyty_local_speculate_mode.load(std::memory_order_relaxed) == 0) [[unlikely]]
+			CommandProcessor::WeaveFeed(submission.scout_sequence, submission.commands,
+			                            !submission.constant_commands.empty(),
+			                            submission.reset_processor || m_scout_reset);
+#endif
 		m_scout_reset = false;
 	} else if (submission.type == SubmissionType::FlipPreparation && submission.reset_processor) {
 		m_scout_reset = true;
@@ -1283,6 +1352,105 @@ void GuestGpu::WaitForIdle() {
 	while (m_processing || !m_commands.empty() || m_submission_count != 0) {
 		m_idle.Wait(&m_queue_mutex);
 	}
+}
+
+// KYTY_SPECULATE=4: a blocked front's stored wait re-tested where the selector and ReadyFrontElsewhere trusted
+// `blocked` (cleared otherwise only when a submission completes or after the selector's idle wait). The word is read as
+// the GPU thread's WAIT_REG_MEM reads it (no speculation): through the backing view on a page a pending guarded write
+// guards, else the guest's word. Where that read would fault into the fault handler (a read-watched page: its read-back,
+// the handler's locks and waits), or the page has no access (GuardedCopy stops at a fault before the guest-memory
+// handler), it is not read: kept blocked, as before. Only a hint: the packet itself runs the wait again when the queue
+// runs, so a pass stale by then blocks again (one more slice); a fail or an unread word keeps today's behaviour.
+static bool RetestWait(uint64_t address, uint64_t reference, uint64_t mask, uint32_t function, uint32_t size) {
+	uint64_t value = 0;
+	if (const auto* backing = WriteGuard::GuardedBacking(address, size)) {
+		std::memcpy(&value, backing, size);
+	} else if (Libs::LibKernel::Memory::ReadFaults(address, size) ||
+	           Common::GuardedCopy(&value, reinterpret_cast<const void*>(address), size) != 0) {
+		return false;
+	}
+	return TestWaitRegMemValue(value, reference, mask, function);
+}
+
+uint32_t GuestGpu::RetestBlockedFronts() {
+	// (Caller holds m_queue_mutex. The fronts copied under it; the words read without it, as the wait's handler reads
+	// them, so no lock of the read's is taken under it. Only this thread pops or requeues a front, so the fronts are the
+	// same ones when it is taken again.)
+	struct Front {
+		uint32_t   id = 0;
+		FailedWait wait;
+		bool       pass = false;
+	};
+	std::array<Front, QueueCount> fronts;
+	uint32_t                      count = 0;
+	for (uint32_t id = 0; id < QueueCount; ++id) {
+		auto& wait = m_failed_waits[id];
+		if (wait.size == 0) continue;
+		const auto& queue = m_queues[id];
+		// (Its front gone, taken or unblocked meanwhile: the wait is not that front's any more.)
+		if (queue.empty() || queue.front().serial != wait.serial || !queue.front().blocked) {
+			wait = {};
+			--m_failed_waits_n;
+			continue;
+		}
+		fronts[count++] = {id, wait, false};
+	}
+	if (count == 0) return 0;
+	m_queue_mutex.Unlock();
+	for (uint32_t i = 0; i < count; ++i)
+		fronts[i].pass = RetestWait(fronts[i].wait.address, fronts[i].wait.reference, fronts[i].wait.mask,
+		                            fronts[i].wait.function, fronts[i].wait.size);
+	m_queue_mutex.Lock();
+	uint32_t unblocked = 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		if (!fronts[i].pass) continue;
+		auto& queue = m_queues[fronts[i].id];
+		if (queue.empty() || queue.front().serial != fronts[i].wait.serial || !queue.front().blocked) continue;
+		queue.front().blocked = false;
+		if (m_failed_waits[fronts[i].id].size != 0) {
+			m_failed_waits[fronts[i].id] = {};
+			--m_failed_waits_n;
+		}
+		++unblocked;
+	}
+	return unblocked;
+}
+
+// Under the queue mutex the runnable fronts of the other queues are looked at (the async speculation's: its serial and
+// chunk taken); the async speculation's own lock is taken after the queue mutex is released (FrontReady), so no two
+// locks are held at once. A front gone meanwhile only costs a wasted yield: the selector takes what is runnable. None
+// runnable: the blocked fronts' stored waits re-tested; one that passes is unblocked, and the fronts looked at again.
+int GuestGpu::ReadyFrontElsewhere() noexcept {
+	auto* gpu = g_gpu_state;
+	if (gpu == nullptr || !IsGpuThread()) return 0;
+	const auto look = [gpu] {
+		bool     async_front = false, compute_front = false;
+		uint64_t async_serial = 0;
+		uint32_t async_chunk  = 0;
+		{
+			Common::LockGuard lock(gpu->m_queue_mutex);
+			for (uint32_t id = 1; id < QueueCount; ++id) {
+				const auto& queue = gpu->m_queues[id];
+				if (queue.empty()) continue;
+				const auto& front = queue.front();
+				if (front.blocked || front.type != SubmissionType::Compute || !gpu->CanProcessSubmission(front)) continue;
+				if (gpu->m_speculation_async && id == gpu->m_async_queue && front.constant_commands.empty()) {
+					if (!async_front) async_front = true, async_serial = front.serial, async_chunk = front.spec_chunk;
+				} else {
+					compute_front = true;
+				}
+			}
+		}
+		if (async_front && gpu->m_speculation_async && gpu->m_speculation_async->FrontReady(async_serial, async_chunk))
+			return 1;
+		return compute_front ? 2 : 0;
+	};
+	if (const int target = look(); target != 0) return target;
+	{
+		Common::LockGuard lock(gpu->m_queue_mutex);
+		if (gpu->m_failed_waits_n == 0 || gpu->RetestBlockedFronts() == 0) return 0;
+	}
+	return look();
 }
 
 bool GuestGpu::CanProcessSubmission(const Submission& submission) const {
@@ -1349,6 +1517,8 @@ void GuestGpu::ThreadRun(void* data) {
 		const char* pass_env    = std::getenv("KYTY_SPEC_PASS_THREAD");
 		const bool  pass_thread = (pass_env == nullptr || std::atoi(pass_env) > 0) &&
 		                          kyty_local_speculate_threads.load(std::memory_order_relaxed) + 1 < Spec::MaxPacketSlots;
+		static_assert(AsyncUpload::SpecPacketSlots == Spec::MaxPacketSlots); // (the upload pipe's count repeats this test)
+		AsyncUpload::g_spec_pass_made.store(pass_thread ? 1 : 0, std::memory_order_relaxed);
 		gpu->m_speculation = std::make_unique<Speculation>(gpu->m_renderer, 0, 0, 0, pass_thread);
 		gpu->m_ahead.store(gpu->m_speculation.get(), std::memory_order_release);
 		// (The async queue's threads take the packet slots after the graphics queue's: none left, no async speculation.)
@@ -1371,6 +1541,9 @@ void GuestGpu::ThreadRun(void* data) {
 	};
 	// (A KYTY_SPECULATE=4 boot: the mode table's values set before the first packet, as a live `mode 4` sets them; the
 	// switches whose Find keeps main's default, the four levers, take mode 4's here.)
+	// (KYTY_SPEC_TEXCACHE_SHARED: the texture cache lock's shared mode, after the switches above, before the speculation
+	// threads that take it shared exist.)
+	gpu->m_renderer.GetTextureCache().ApplySharedMode(kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4);
 	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4) {
 		ModeToggle::ApplyTable(4);
 		start_speculation();
@@ -1381,6 +1554,11 @@ void GuestGpu::ThreadRun(void* data) {
 	const auto apply_mode = [gpu, &start_speculation] {
 		const int want = ModeToggle::g_request.load(std::memory_order_acquire);
 		if (want < 0) return;
+		// (KYTY_SPEC_TEXCACHE_SHARED: the texture cache lock's shared mode for mode 4, before m_queue_mutex (its take
+		// waits for the lock's exclusive holder: no new lock order) and before start_speculation makes the threads that
+		// take it shared. Turned on even if the switch to mode 4 below waits for a later call: until then mode 0's takes
+		// only find no readers to drain.)
+		if (want == 4) gpu->m_renderer.GetTextureCache().ApplySharedMode(true);
 		std::unique_ptr<Speculation> old, old_async;
 		{
 			Common::LockGuard lock(gpu->m_queue_mutex);
@@ -1426,7 +1604,11 @@ void GuestGpu::ThreadRun(void* data) {
 		// (Mode 0 once no speculation thread is left: Spec::Current(), the recorder and executor accessors read the global
 		// first, so a thread still translating would otherwise take the normal path. No packet runs in between: this is
 		// the GPU thread between submissions.)
-		if (want == 0) kyty_local_speculate_mode.store(0, std::memory_order_relaxed);
+		if (want == 0) {
+			RenderExecutor::SettleDrain(true); // (the commits' catalog parts still waiting, under mode 4's catalog writes)
+			kyty_local_speculate_mode.store(0, std::memory_order_relaxed);
+			Speculation::GpuThreadAffinityAtFlip(); // (KYTY_SPEC_GPU_AFFINITY: the GPU thread's mask given back, if changed)
+		}
 		std::printf("Mode: KYTY_SPECULATE=%d (live)\n", want);
 		std::fflush(stdout);
 		Loader::DemonsSoulsWarp::ShowNotice(want == 4 ? "Mode 4 (speculation on)" : "Mode 0 (speculation off)", 3);
@@ -1441,6 +1623,12 @@ void GuestGpu::ThreadRun(void* data) {
 
 	for (;;) {
 		if (ModeToggle::g_request.load(std::memory_order_relaxed) >= 0) apply_mode();
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+		// KYTY_WEAVE: paused once a live change has set KYTY_SPECULATE to 4, before another packet or guest command
+		// runs (weave-order.inc).
+		if (Weave::Active() && kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0) [[unlikely]]
+			gpu->m_gfx_cp->WeaveModeChanged();
+#endif
 		PageManager::FlushDeferredProtection(); // (before a guest command, an idle wait, another queue's turn)
 		Submission                   submission;
 		Common::UniqueFunction<void> command;
@@ -1456,13 +1644,25 @@ void GuestGpu::ThreadRun(void* data) {
 					gpu->m_queue_mutex.Lock();
 					continue;
 				}
+				// A freed range whose copies completed: written back and let go now, while nothing else waits, one at a time,
+				// as a command (GpuResourceManager::ServiceFreedReadback). With one whose copies run still, the wait looks
+				// again in 2 ms.
+				auto& resources = gpu->m_renderer.GetGpuResources();
+				if (resources.FreedReadbackReady()) {
+					gpu->m_commands.push_back(Common::UniqueFunction<void>([&resources] { resources.ServiceFreedReadback(); }));
+					gpu->m_pending_commands.fetch_add(1, std::memory_order_seq_cst);
+					continue;
+				}
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
 				LiveTrace::Event(LiveTrace::RenderIdle, 1, 0);
 				const auto idle = std::chrono::steady_clock::now();
 				LiveControl::NoteRenderIdle(idle.time_since_epoch().count());
 				GpuIdle::g_idle.store(true, std::memory_order_release); // (gpu-idle.h)
-				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				if (resources.FreedReadbackSubmitted())
+					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 2000); // (us)
+				else
+					gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 				GpuIdle::g_idle.store(false, std::memory_order_release);
 				LiveControl::g_render_idle_ns += (std::chrono::steady_clock::now() - idle).count();
 				LiveTrace::Event(LiveTrace::RenderIdle, 0, 0);
@@ -1477,15 +1677,23 @@ void GuestGpu::ThreadRun(void* data) {
 				EXIT_IF(gpu->m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
 				gpu->m_processing = true;
 			} else {
+				// (KYTY_SPECULATE=4: a front blocked at a wait that passes now is runnable; the mutex was released for the
+				// reads, so what came meanwhile is looked at again: a pass, or a command whose Signal found no waiter then.)
+				if (gpu->m_failed_waits_n != 0) [[unlikely]]
+					if (gpu->RetestBlockedFronts() != 0 || !gpu->m_commands.empty()) continue;
 				int selected_queue = -1;
-				for (uint32_t offset = 0; offset < QueueCount; offset++) {
-					const auto id = (gpu->m_next_queue + offset) % QueueCount;
-					if (!gpu->m_queues[id].empty() && !gpu->m_queues[id].front().blocked &&
-					    gpu->CanProcessSubmission(gpu->m_queues[id].front())) {
-						selected_queue = static_cast<int>(id);
-						break;
+				// (KYTY_SPECULATE=4: a front requeued by a yield is passed over in the first look, taken in the second when
+				// no other front is runnable. With none marked, one look.)
+				for (int look = gpu->m_yields != 0 ? 0 : 1; look < 2 && selected_queue < 0; ++look)
+					for (uint32_t offset = 0; offset < QueueCount; offset++) {
+						const auto id = (gpu->m_next_queue + offset) % QueueCount;
+						if (!gpu->m_queues[id].empty() && !gpu->m_queues[id].front().blocked &&
+						    (look != 0 || !gpu->m_queues[id].front().yielded) &&
+						    gpu->CanProcessSubmission(gpu->m_queues[id].front())) {
+							selected_queue = static_cast<int>(id);
+							break;
+						}
 					}
-				}
 				if (selected_queue < 0) {
 					if (gpu->m_renderer.GetCommandScheduler().FlushPending()) {
 						gpu->m_queue_mutex.Unlock();
@@ -1512,6 +1720,12 @@ void GuestGpu::ThreadRun(void* data) {
 				auto& queue = gpu->m_queues[static_cast<uint32_t>(selected_queue)];
 				submission  = std::move(queue.front());
 				queue.pop_front();
+				// (A yield's mark is the run that set it; taken, it is cleared, so a requeue after this run carries only
+				// this run's yield.)
+				if (submission.yielded) [[unlikely]] {
+					submission.yielded = false;
+					--gpu->m_yields;
+				}
 				gpu->m_submission_count--;
 				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
 				gpu->m_processing = true;
@@ -1520,6 +1734,9 @@ void GuestGpu::ThreadRun(void* data) {
 			}
 		}
 		if (should_stop) {
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+			if (Weave::Enabled()) Weave::StopAll(); // (before the scout: its threads read the scout's write clock)
+#endif
 			Scout::Stop();
 			gpu->m_gfx_cp->BufferWait();
 			gpu->m_renderer.GetMutex().ResignOwner();
@@ -1557,9 +1774,31 @@ void GuestGpu::ThreadRun(void* data) {
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		LiveCounters::Add(LiveCounters::Submissions);
+		// (KYTY_SPECULATE=4: a yield's mark lasts until the next submission returns.)
+		if (gpu->m_yields != 0) [[unlikely]]
+			for (auto& queue: gpu->m_queues)
+				if (!queue.empty() && queue.front().yielded) {
+					queue.front().yielded = false;
+					--gpu->m_yields;
+				}
+		// (KYTY_SPECULATE=4: the wait this run suspended at, taken; a compute submission requeued blocked keeps it for
+		// the re-test, any other run none.)
+		if (g_failed_wait.size != 0) [[unlikely]] {
+			const auto wait   = std::exchange(g_failed_wait, {});
+			auto&      stored = gpu->m_failed_waits[submission.queue_id];
+			if (stored.size != 0) stored = {}, --gpu->m_failed_waits_n;
+			if (!complete && !submission.yielded && submission.type == SubmissionType::Compute) {
+				stored = {submission.serial, wait.address, wait.reference, wait.mask, wait.function, wait.size};
+				++gpu->m_failed_waits_n;
+			}
+		}
 		if (!complete) {
 			LiveCounters::Add(LiveCounters::SubmissionRequeues);
-			submission.blocked = true;
+			// (KYTY_SPECULATE=4: requeued by a yield, not blocked.)
+			if (submission.yielded) [[unlikely]]
+				++gpu->m_yields;
+			else
+				submission.blocked = true;
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
 			gpu->m_submission_count++;
 		} else {
@@ -1603,6 +1842,12 @@ bool GuestGpu::Process(Submission& submission) {
 	if (first_slice) {
 		submission.started = true;
 		if (submission.type == SubmissionType::Graphics && Scout::Running()) Scout::BeginSubmission(submission.scout_sequence);
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+		// (The weave: queue 0's graphics submissions woven, its others not; paused while KYTY_SPECULATE=4,
+		// weave-order.inc.)
+		if (Weave::Enabled() && submission.queue_id == 0) [[unlikely]]
+			cp.WeaveSubmission(submission.type == SubmissionType::Graphics ? submission.scout_sequence : 0);
+#endif
 		cp.SetSubmitId(++m_submit_id);
 		cp.ResetDeCe();
 		cp.SetFlip({});
@@ -1650,6 +1895,11 @@ bool GuestGpu::Process(Submission& submission) {
 						                         ? m_speculation->Resume(cp, submission.command_execution)
 						                         : m_speculation->CommitReady(cp, job, submission.spec_chunk,
 						                                                      submission.command_execution, submission.spec_end);
+						// (Nothing committed: requeued at this chunk, another queue's front first.)
+						if (outcome == Speculation::Outcome::Yield) {
+							submission.yielded = true;
+							break;
+						}
 						progressed |= outcome != Speculation::Outcome::None;
 						if (outcome == Speculation::Outcome::Blocked) break;
 						if (outcome == Speculation::Outcome::Whole) {
@@ -2074,12 +2324,28 @@ static int32_t GsUserSgprAt(uint32_t location) {
 	return id < 32u ? static_cast<int32_t>(id) : -1;
 }
 
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+#include "weave-reader.inc"
+#include "weave-order.inc"
+#include "weave-copies.inc"
+#endif
+
 void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 	// (KYTY_SPECULATE=4: the state pass, the speculation's threads and the GPU thread's chunked runs take
 	// ProcessPm4Spec. Mode 0 runs main's loop: none of their per-packet checks. The mode is 4 from before the first
 	// speculation until its results are discarded, so a run never changes copies midway.)
 	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0) [[unlikely]]
 		return ProcessPm4Spec(execution, stop_depth);
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+	// (KYTY_WEAVE=1: queue 0's processor while the weave runs on it, the same loop with its hooks at the draw packets.)
+	if (g_weave_order.turns == this) [[unlikely]]
+		return ProcessPm4Loop<true>(execution, stop_depth);
+#endif
+	ProcessPm4Loop<false>(execution, stop_depth);
+}
+
+template <bool kWeave>
+void CommandProcessor::ProcessPm4Loop(Pm4Execution& execution, size_t stop_depth) {
 	while (execution.m_buffer_stack.size() > stop_depth) {
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->ProcessCommands();
@@ -2122,6 +2388,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			     total_dw - remaining_dw, packet_header, opcode, KYTY_PM4_LEN(packet_header));
 		}
 
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+		// KYTY_WEAVE: at a top-level draw packet, a parcel opened or passed, a part of a worker's strand spliced here
+		// (its packets skipped: true), or the packet the GPU thread's own (weave-order.inc).
+		if constexpr (kWeave)
+			if (buffer_index == 0 && WeaveDrawPacket(opcode) && WeaveAt(execution)) continue;
+#endif
 		// KYTY_SCOUT: queue 0's draws, numbered as the scout numbers them (skipped ones too).
 		if (Scout::IsDraw(opcode) && !IsAsyncComputeQueue() && Scout::Running()) Scout::NoteDraw(packet);
 
@@ -2273,6 +2545,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				}
 			}
 		}
+		// KYTY_WEAVE: a draw of the open parcel that a handler makes is watched: if it changes the registers, the
+		// parcel closes (weave-order.inc).
+		if constexpr (kWeave)
+			if (g_weave_order.open && WeaveDrawPacket(opcode)) [[unlikely]]
+				WeaveYieldBegin(execution);
 #endif
 		if (opcode != Pm4::IT_DRAW_INDEX_INDIRECT) m_draw_run_skip = 0;
 		if (packet_header == 0xc0032500u && !GraphicsRunDebugDumpEnabled()) {
@@ -2282,6 +2559,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				execution.m_buffer_stack[buffer_index].offset_dw += consumed;
 				execution.m_made_progress = true;
 				GetScheduler().CompleteDraws(consumed / 5u);
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+				if constexpr (kWeave)
+					if (g_weave_order.yield) [[unlikely]]
+						WeaveYieldEnd();
+#endif
 				continue;
 			}
 		}
@@ -2302,6 +2584,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			     total_dw - remaining_dw, packet_header);
 		}
 
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+		// KYTY_WEAVE: a queue-0 top-level DISPATCH_DIRECT tested against the reader's record of it (weave-copies.inc).
+		bool weave_copy = false;
+		if constexpr (kWeave)
+			weave_copy = buffer_index == 0 && opcode == Pm4::IT_DISPATCH_DIRECT && WeaveCopyBefore(execution);
+#endif
 		const uint32_t packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
@@ -2311,8 +2599,17 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			return;
 		}
 		EXIT_IF(execution.m_buffer_stack.size() != buffer_index + 1);
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+		if constexpr (kWeave)
+			if (weave_copy) WeaveCopyAfter();
+#endif
 		execution.m_buffer_stack[buffer_index].offset_dw += packet_dw;
 		execution.m_made_progress = true;
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+		if constexpr (kWeave)
+			if (g_weave_order.yield) [[unlikely]]
+				WeaveYieldEnd();
+#endif
 		if (opcode == Pm4::IT_DRAW_INDEX_2 || opcode == Pm4::IT_DRAW_INDEX_OFFSET_2 || opcode == Pm4::IT_DRAW_INDEX_AUTO ||
 		    opcode == Pm4::IT_DRAW_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_INDIRECT ||
 		    opcode == Pm4::IT_DRAW_INDIRECT_MULTI || opcode == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI)
@@ -2334,8 +2631,39 @@ void CommandProcessor::ProcessPm4Spec(Pm4Execution& execution, size_t stop_depth
 	const bool note_words = spec != nullptr && !GuestGpu::IsGpuThread();
 	// (spec_flush_keep: read once a call; mode 4 only.)
 	const bool flush_keep = kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4;
+	// (Mode 4, a speculation's thread off the GPU thread: packet_light.) A register packet (SET_CONTEXT_REG, SET_SH_REG,
+	// SET_UCONFIG_REG(_INDEX); not the INDIRECT forms, which read memory) takes no Spec::EnterPacket and no Mark at its
+	// start. Its handlers (pm4Handlers.cpp CpOpSetContextReg / CpOpSetShaderReg / CpOpSetUconfigReg and the HwCtx / HwSh /
+	// HwUc register functions they call) set the processor's registers only: no note of the state (Spec::State's lists,
+	// bda_all), no recorded Vulkan work, no buffer, image or catalog lookup. So:
+	// - Mark: what it would take at the packet's start (Sizes, bda_all, RecordedWrites) is what it takes at any point of
+	//   the packet. Such a packet can still be refused (an offset past its bank, "register packet of other data"; an exit
+	//   in a register function, "malformed packet"; the AA sample look-ahead's copy) or cancelled at the poll; every such
+	//   return goes through `refuse` or the cancel stop below, which take the Mark first (State::light_unmarked, on the
+	//   state so that a refusal any call level meets takes it: an exit thrown out of a nested call (INDIRECT_BUFFER) is
+	//   refused by the outer level's `refuse`; Translate takes it too before its Rollback), so Translate's Rollback and its
+	//   partial-work check see the checkpoint they see without. It is cleared at each loop turn and when a call returns
+	//   (not when an exception leaves it), so no later packet's or outer packet's refusal takes it.
+	// - EnterPacket: only while the thread's packet slot holds an earlier packet of this translation (not 0, as
+	//   LeavePackets leaves it between translations: a translation's first packets enter as before). A release
+	//   (PacketNow) during such a packet waits for that earlier packet to be passed, which happens at the next packet
+	//   that enters, the same one as without or a later one (a register packet references nothing released): frees
+	//   only come later, never earlier.
+	const bool packet_light = note_words && flush_keep;
+	// (packet_light: a return clears the pending Mark; an exception leaving the call keeps it for the level that catches
+	// it. Armed only then: nothing to do on the other paths.)
+	struct LightMarkEnd {
+		Spec::State* spec       = nullptr;
+		int          exceptions = 0;
+		~LightMarkEnd() {
+			if (spec != nullptr && std::uncaught_exceptions() == exceptions) spec->light_unmarked = false;
+		}
+	} light_mark_end;
+	if (packet_light) light_mark_end.spec = spec, light_mark_end.exceptions = std::uncaught_exceptions();
 	// A speculation's refused packet suspends the execution there (speculation.cpp goes on past it, or stops).
 	const auto refuse = [&](const char* why) {
+		if (spec != nullptr && spec->light_unmarked) // (packet_light)
+			spec->Mark(LocalVulkanRecording::RecordedWrites()), spec->light_unmarked = false;
 		Spec::Refuse(why);
 		execution.m_suspended = true;
 	};
@@ -2383,6 +2711,7 @@ void CommandProcessor::ProcessPm4Spec(Pm4Execution& execution, size_t stop_depth
 		return false;
 	};
 	while (execution.m_buffer_stack.size() > stop_depth) {
+		if (packet_light) spec->light_unmarked = false; // (a packet before this one is done with its Mark)
 		if (spec != nullptr && spec->refused != nullptr) return refuse(spec->refused);
 		if (g_gpu_state != nullptr && spec == nullptr) { // (a speculation's thread runs no guest commands)
 			g_gpu_state->ProcessCommands();
@@ -2636,11 +2965,20 @@ void CommandProcessor::ProcessPm4Spec(Pm4Execution& execution, size_t stop_depth
 			spec->NoteCommandWords(reinterpret_cast<uint64_t>(cursor.Position() + cursor.offset_dw),
 			                       uint64_t {KYTY_PM4_LEN(packet_header)} * 4u);
 		if (spec != nullptr) {
-			if (!GuestGpu::IsGpuThread()) Spec::EnterPacket();
-			spec->Mark(LocalVulkanRecording::RecordedWrites());
+			// (packet_light: a register packet's EnterPacket and Mark left out; see `packet_light`.)
+			const bool light = packet_light &&
+			                   (opcode == Pm4::IT_SET_CONTEXT_REG || opcode == Pm4::IT_SET_SH_REG ||
+			                    opcode == Pm4::IT_SET_UCONFIG_REG || opcode == Pm4::IT_SET_UCONFIG_REG_INDEX) &&
+			                   Spec::g_packet[Spec::t_packet_slot].value.load(std::memory_order_relaxed) != 0;
+			if (!GuestGpu::IsGpuThread() && !light) Spec::EnterPacket();
+			if (light) spec->light_unmarked = true;
+			else spec->Mark(LocalVulkanRecording::RecordedWrites());
 			// (Between packets, nothing of this one recorded: what is translated so far is committed, the rest is taken the
 			// normal way.)
 			if (spec->cancel != nullptr && spec->cancel->load(std::memory_order_relaxed)) {
+				if (spec->cancel_seen != nullptr) spec->cancel_seen->store(true, std::memory_order_release); // (CommitReady's spin)
+				if (spec->light_unmarked) // (packet_light)
+					spec->Mark(LocalVulkanRecording::RecordedWrites()), spec->light_unmarked = false;
 				Spec::Stop("cancelled: the GPU thread came for it");
 				execution.m_suspended = true;
 				return;
@@ -3055,6 +3393,87 @@ void CommandProcessor::DrawIndexOffset(uint32_t index_offset, uint32_t index_cou
 	DrawIndex({.index_count = index_count, .index_addr = index_addr});
 }
 
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+bool CommandProcessor::NativeXprDrawsArgs(std::span<const uint32_t> packets, NativeDrawArgs& args) const {
+	static_assert(NativeDrawArgs::MaxDraws == DrawIndirectRunMax);
+	if (packets.size() < 5 || (packets[4] & ~0x20u) != 2u || m_index_type_and_size > 1 || !m_index_base_addr ||
+	    !m_index_buffer_size || !m_draw_indirect_args_base_addr ||
+	    m_ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList)
+		return false;
+	// A run: consecutive packets that differ only in the argument offset draw
+	// the same object (no register write between them).
+	uint32_t count = 1;
+	while (count < NativeDrawArgs::MaxDraws && (count + 1u) * 5u <= packets.size()) {
+		const auto* next = packets.data() + count * 5u;
+		if (next[0] != 0xc0032500u || next[2] != packets[2] || next[3] != packets[3] ||
+		    next[4] != packets[4])
+			break;
+		++count;
+	}
+	for (uint32_t i = 0; i < count; ++i) args.commands[i] = m_draw_indirect_args_base_addr + packets[i * 5u + 1u];
+	const uint64_t element = m_index_type_and_size == 0 ? 2 : 4;
+	args.count             = count;
+	args.index_base        = m_index_base_addr;
+	args.index_bytes       = uint64_t {m_index_buffer_size} * element;
+	args.index_type        = m_index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+	args.is_direct         = false;
+	args.dwords            = count * 5u;
+	return true;
+}
+
+bool CommandProcessor::NativeMultiDrawArgs(std::span<const uint32_t> packet, NativeDrawArgs& args) const {
+	// What CpOpDrawIndirectMulti takes, of a count the packet holds (not read from memory), the arguments one after
+	// another: the draws of as many DRAW_INDEX_INDIRECT (TryNativeXprDraws).
+	if (packet.size() < 10 || ((packet[4] >> 30u) & 1u) != 0 || packet[5] == 0 ||
+	    packet[5] > NativeDrawArgs::MaxDraws || packet[8] != sizeof(DrawIndexedIndirectArgs) ||
+	    (packet[9] & ~0x20u) != 2u || m_index_type_and_size > 1 || !m_index_base_addr || !m_index_buffer_size ||
+	    !m_draw_indirect_args_base_addr || m_ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList)
+		return false;
+	const uint32_t count = packet[5];
+	for (uint32_t i = 0; i < count; ++i)
+		args.commands[i] = m_draw_indirect_args_base_addr + packet[1] + uint64_t {i} * sizeof(DrawIndexedIndirectArgs);
+	const uint64_t element = m_index_type_and_size == 0 ? 2 : 4;
+	args.count             = count;
+	args.index_base        = m_index_base_addr;
+	args.index_bytes       = uint64_t {m_index_buffer_size} * element;
+	args.index_type        = m_index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+	args.is_direct         = false;
+	args.dwords            = 10;
+	return true;
+}
+
+bool CommandProcessor::NativeDirectDrawArgs(std::span<const uint32_t> packet, NativeDrawArgs& args) const {
+	if (m_index_type_and_size > 1 || m_ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList) return false;
+	// What CpOpDrawIndex / CpOpDrawIndexOffset accept (anything else takes them).
+	const uint64_t element = m_index_type_and_size == 0 ? 2 : 4;
+	uint64_t       index_address = 0;
+	uint32_t       index_count = 0, size = 0;
+	if (packet.size() >= 6 && packet[0] == 0xc0042700u) {
+		index_address = packet[2] | (uint64_t {packet[3]} << 32u);
+		index_count   = packet[4];
+		size          = 6;
+		if (index_count > packet[1] || (packet[5] & ~0x20u) != 0) return false;
+	} else if (packet.size() >= 5 && packet[0] == 0xc0033500u && m_index_base_addr != 0) {
+		index_address = m_index_base_addr + uint64_t {packet[2]} * element;
+		index_count   = packet[3];
+		size          = 5;
+		if (index_count > packet[1] || (packet[4] & ~0x20u) != 0) return false;
+	} else {
+		return false;
+	}
+	// A zero-sized draw draws nothing on the normal path either (it returns first).
+	if (index_count == 0 || index_address == 0 || index_address % element != 0) return false;
+	args.count       = 0;
+	args.index_base  = index_address;
+	args.index_bytes = uint64_t {index_count} * element;
+	args.index_type  = m_index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+	args.is_direct   = true;
+	args.direct      = {index_address, index_count, m_num_instances};
+	args.dwords      = size;
+	return true;
+}
+#endif
+
 uint32_t CommandProcessor::TryNativeXprDraws(std::span<const uint32_t> packets, bool clean) {
 	LiveCensus::Scope census(LiveCensus::NativeXpr, 0);
 	LiveTrace::MarkAfter gpu_mark {[&] { return GetScheduler().Current().RawHandle(); }, LiveTrace::MarkNativeXpr,
@@ -3066,40 +3485,21 @@ uint32_t CommandProcessor::TryNativeXprDraws(std::span<const uint32_t> packets, 
 		executor.NativeXprForgetState();
 		return 0;
 	}
-	if (packets.size() < 5 || (packets[4] & ~0x20u) != 2u || m_index_type_and_size > 1 ||
-	    !m_index_base_addr || !m_index_buffer_size || !m_draw_indirect_args_base_addr ||
-	    m_ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList ||
-	    HudAnchor::Scaled(m_ctx, m_sh_ctx.GetVs(), m_sh_ctx.GetPs())) {
+	NativeDrawArgs args;
+	if (!NativeXprDrawsArgs(packets, args) || HudAnchor::Scaled(m_ctx, m_sh_ctx.GetVs(), m_sh_ctx.GetPs())) {
 		// The cached draw-state key covers only draws the native path saw.
 		executor.NativeXprForgetState();
 		return 0;
 	}
-	// A run: consecutive packets that differ only in the argument offset draw
-	// the same object (no register write between them).
-	constexpr uint32_t max_draws = DrawIndirectRunMax;
-	uint32_t           count     = 1;
-	while (count < max_draws && (count + 1u) * 5u <= packets.size()) {
-		const auto* next = packets.data() + count * 5u;
-		if (next[0] != 0xc0032500u || next[2] != packets[2] || next[3] != packets[3] ||
-		    next[4] != packets[4])
-			break;
-		++count;
-	}
-	std::array<uint64_t, max_draws> commands; // the first `count` are written, only they are read
-	for (uint32_t i = 0; i < count; ++i) commands[i] = m_draw_indirect_args_base_addr + packets[i * 5u + 1u];
 	CheckBuffer();
-	const uint64_t element = m_index_type_and_size == 0 ? 2 : 4;
-	if (clean && executor.TableContinue(CurrentBuffer(), {commands.data(), count}, m_index_base_addr,
-	                                    uint64_t {m_index_buffer_size} * element,
-	                                    m_index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32,
-	                                    nullptr))
-		return count * 5u;
+	if (clean && executor.TableContinue(CurrentBuffer(), {args.commands.data(), args.count}, args.index_base,
+	                                    args.index_bytes, args.index_type, nullptr))
+		return args.dwords;
 	// On refusal NativeXprTry has asked the normal path to store when that helps.
-	if (!executor.NativeXprTry(CurrentBuffer(), clean, {commands.data(), count}, m_index_base_addr,
-	                           uint64_t {m_index_buffer_size} * element,
-	                           m_index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32))
+	if (!executor.NativeXprTry(CurrentBuffer(), clean, {args.commands.data(), args.count}, args.index_base,
+	                           args.index_bytes, args.index_type))
 		return 0;
-	return count * 5u;
+	return args.dwords;
 #else
 	(void)packets;
 	(void)clean;
@@ -3117,29 +3517,19 @@ uint32_t CommandProcessor::TryNativeMultiDraw(std::span<const uint32_t> packet) 
 		executor.NativeXprForgetState();
 		return 0u;
 	};
-	// What CpOpDrawIndirectMulti takes, of a count the packet holds (not read from memory), the arguments one after
-	// another: the draws of as many DRAW_INDEX_INDIRECT (TryNativeXprDraws).
-	constexpr uint32_t max_draws = 64;
-	if (FrameCapture::Active() || packet.size() < 10 || ((packet[4] >> 30u) & 1u) != 0 || packet[5] == 0 ||
-	    packet[5] > max_draws || packet[8] != sizeof(DrawIndexedIndirectArgs) || (packet[9] & ~0x20u) != 2u ||
-	    m_index_type_and_size > 1 || !m_index_base_addr || !m_index_buffer_size || !m_draw_indirect_args_base_addr ||
-	    m_ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList || HudAnchor::Scaled(m_ctx, m_sh_ctx.GetVs(), m_sh_ctx.GetPs()))
+	NativeDrawArgs args;
+	if (FrameCapture::Active() || !NativeMultiDrawArgs(packet, args) ||
+	    HudAnchor::Scaled(m_ctx, m_sh_ctx.GetVs(), m_sh_ctx.GetPs()))
 		return skip();
-	const uint32_t                  count = packet[5];
-	std::array<uint64_t, max_draws> commands; // the first `count` are written, only they are read
-	for (uint32_t i = 0; i < count; ++i)
-		commands[i] = m_draw_indirect_args_base_addr + packet[1] + uint64_t {i} * sizeof(DrawIndexedIndirectArgs);
 	CheckBuffer();
-	const uint64_t element    = m_index_type_and_size == 0 ? 2 : 4;
-	const auto     index_type = m_index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
 	if (DrawStateObserver::g_shadow.last_clean &&
-	    executor.TableContinue(CurrentBuffer(), {commands.data(), count}, m_index_base_addr,
-	                           uint64_t {m_index_buffer_size} * element, index_type, nullptr))
-		return 10;
-	if (!executor.NativeXprTry(CurrentBuffer(), DrawStateObserver::g_shadow.last_clean, {commands.data(), count},
-	                           m_index_base_addr, uint64_t {m_index_buffer_size} * element, index_type))
+	    executor.TableContinue(CurrentBuffer(), {args.commands.data(), args.count}, args.index_base, args.index_bytes,
+	                           args.index_type, nullptr))
+		return args.dwords;
+	if (!executor.NativeXprTry(CurrentBuffer(), DrawStateObserver::g_shadow.last_clean,
+	                           {args.commands.data(), args.count}, args.index_base, args.index_bytes, args.index_type))
 		return 0;
-	return 10;
+	return args.dwords;
 #else
 	(void)packet;
 	return 0;
@@ -3160,36 +3550,16 @@ uint32_t CommandProcessor::TryNativeDirectDraw(std::span<const uint32_t> packet)
 	if (FrameCapture::Active() || XprCapture::Enabled() || m_index_type_and_size > 1 ||
 	    m_ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList || HudAnchor::Scaled(m_ctx, m_sh_ctx.GetVs(), m_sh_ctx.GetPs()))
 		return skip();
-	// What CpOpDrawIndex / CpOpDrawIndexOffset accept (anything else takes them).
-	const uint64_t element = m_index_type_and_size == 0 ? 2 : 4;
-	uint64_t       index_address = 0;
-	uint32_t       index_count = 0, size = 0;
-	if (packet.size() >= 6 && packet[0] == 0xc0042700u) {
-		index_address = packet[2] | (uint64_t {packet[3]} << 32u);
-		index_count   = packet[4];
-		size          = 6;
-		if (index_count > packet[1] || (packet[5] & ~0x20u) != 0) return skip();
-	} else if (packet.size() >= 5 && packet[0] == 0xc0033500u && m_index_base_addr != 0) {
-		index_address = m_index_base_addr + uint64_t {packet[2]} * element;
-		index_count   = packet[3];
-		size          = 5;
-		if (index_count > packet[1] || (packet[4] & ~0x20u) != 0) return skip();
-	} else {
-		return skip();
-	}
-	// A zero-sized draw draws nothing on the normal path either (it returns first).
-	if (index_count == 0 || index_address == 0 || index_address % element != 0) return skip();
+	NativeDrawArgs args;
+	if (!NativeDirectDrawArgs(packet, args)) return skip();
 	CheckBuffer();
-	const RenderExecutor::NativeXprDirectDraw draw {index_address, index_count, m_num_instances};
-	const auto index_type = m_index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
 	if (DrawStateObserver::g_shadow.last_clean &&
-	    executor.TableContinue(CurrentBuffer(), {}, index_address, uint64_t {index_count} * element, index_type, &draw))
-		return size;
-	if (!executor.NativeXprTry(CurrentBuffer(), DrawStateObserver::g_shadow.last_clean, {}, index_address,
-	                           uint64_t {index_count} * element,
-	                           m_index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32, &draw))
+	    executor.TableContinue(CurrentBuffer(), {}, args.index_base, args.index_bytes, args.index_type, &args.direct))
+		return args.dwords;
+	if (!executor.NativeXprTry(CurrentBuffer(), DrawStateObserver::g_shadow.last_clean, {}, args.index_base,
+	                           args.index_bytes, args.index_type, &args.direct))
 		return 0;
-	return size;
+	return args.dwords;
 #else
 	(void)packet;
 	return 0;
@@ -4098,6 +4468,12 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 void CommandProcessor::Flip() {
 	LiveControl::Flip();
 	FrameCapture::OnFlip();
+	// (KYTY_SPEC_GPU_AFFINITY, mode 4: the GPU thread's CPUs without the workers' cores, taken here after a change. The
+	// commits' catalog parts still waiting run here under a write that waits: none waits past its frame.)
+	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4 && GuestGpu::IsGpuThread()) {
+		Speculation::GpuThreadAffinityAtFlip();
+		if (RenderExecutor::s_settle_pending_n.load(std::memory_order_relaxed) != 0) RenderExecutor::SettleDrain(true);
+	}
 	CheckBuffer();
 	// (As a CPU flip's preparation does: optimized builds in place, idle shader plans out of memory.)
 	m_renderer.GetPipelineCache().PromoteFinished();

@@ -16,7 +16,11 @@ void SetThreadName(const char* name);
 // The OS id of the calling thread (Linux: gettid, Windows: GetCurrentThreadId).
 uint32_t ThreadId();
 
-// Pins the calling thread to a comma-separated CPU list ("1,2,3"); an empty or invalid
+// A CPU list as read ("0,8-15" -> "0,8,9,10,11,12,13,14,15"; "none" when it names no CPU 0..63): what start-up lines
+// print, so a list read otherwise than meant shows.
+std::string CpuListResolved(const char* list);
+
+// Pins the calling thread to a comma-separated CPU list ("1,2,3", ranges "8-15"); an empty or invalid
 // list leaves the affinity alone.
 void PinThreadToCpuList(const char* list);
 // As PinThreadToCpuList; false: not pinned (no list, or the OS refused it: no CPU of the list the process may run on).
@@ -38,9 +42,34 @@ std::string SpeculationCpuList();
 // `avoid` where there is one, the lowest-numbered first: "16" on an 8 P-core + 16 E-core part. "" where every core is
 // alike or the query fails. Linux: "".
 std::string EfficiencyCpu(const char* avoid);
+// Linux: the highest-numbered logical CPU the process may run on (the main thread's affinity) whose physical core has no
+// CPU of the list `avoid` (SMT siblings: topology/thread_siblings_list; each CPU its own core where the file is missing);
+// where every such core does, the highest CPU outside the list; "" when there is none. The render thread's core
+// (KeepRenderCoreAlone) is avoided too. "8" with "1-7" avoided on an 8-core part numbered 0-7 cores, 8-15 siblings.
+// Windows: "" (not done).
+std::string SpareCpu(const char* avoid);
 // The logical CPUs of the performance cores (the highest efficiency class; all of them where every core is alike) the
 // process may run on; 0 where that is not known (Linux). KYTY_SIMULATE_PCORES=<n> stands in for it (a test).
 uint32_t PerformanceLogicalCpus();
+// "1,2,3" or "0,8-15" -> bit mask of CPUs 0..63; 0 for an empty or invalid list (local-platform.cpp).
+uint64_t CpuListMask(const char* list);
+// The calling thread's CPU mask (bit n: CPU n; Windows: the process's group, read by setting the process's mask and the
+// thread's back; Linux: sched_getaffinity); 0 when unknown. SetCurrentThreadAffinity: the calling thread on those CPUs.
+uint64_t CurrentThreadAffinity();
+bool     SetCurrentThreadAffinity(uint64_t mask);
+// The physical performance cores among the CPUs of `mask` the process may run on: SMT siblings count as one core, cores
+// of a lower efficiency class (E-cores) not at all (Windows: CPU set CoreIndex and EfficiencyClass; every core where all
+// are alike). Linux: the distinct cores (CoreSiblings' thread_siblings_list) among the CPUs of `mask`, every class alike.
+// 0 when unknown.
+uint32_t PerformanceCoresIn(uint64_t mask);
+// The physical cores of every efficiency class among the CPUs of `mask` the process may run on: SMT siblings one core,
+// an E-core one core (Windows: CPU set CoreIndex in the process's affinity mask, CPU-set limits not seen, as
+// PerformanceCoresIn; Linux: the online CPUs the process could run on as it loaded, sched_getaffinity, which a taskset
+// or cgroup cpuset narrows, thread_siblings_list). 0 when unknown. 16 for ~0 on an 8 P-core (16 CPUs) + 8 E-core part.
+uint32_t CoresIn(uint64_t mask);
+// Every logical CPU (0..63) of a physical core that holds a CPU of `mask`: the mask with its SMT siblings (Windows: CPU
+// set CoreIndex; Linux: thread_siblings_list). `mask` itself where the topology is not known.
+uint64_t CoresOf(uint64_t mask);
 
 // Opaque handle of the calling thread for ThreadCpuSeconds (valid while the thread runs).
 uint64_t CurrentThreadHandle();
@@ -85,16 +114,30 @@ bool CurrentThreadStack(uint64_t* low, uint64_t* high);
 // the caller's stores (the slow side of an asymmetric lock, RenderMutex). False where the host has no such call.
 bool FlushProcessWriteBuffers();
 
-// The calling thread kept off the CPUs of a list (KYTY_RENDER_CPUS; null or empty: any CPU); with
-// below-normal priority too: background work that must not hold up the game's threads.
+// The calling thread kept off the CPUs of a list (KYTY_RENDER_CPUS; null or empty: any CPU) and off the core
+// KeepRenderCoreAlone keeps; with below-normal priority too: background work that must not hold up the game's threads.
 void AvoidCpuList(const char* avoid_cpus);
 void MakeBackgroundThread(const char* avoid_cpus);
-// Linux, the render thread (KYTY_RENDER_CORE=<cpu>; 0 or off: not; default on the Steam Deck build: 2): the calling
-// thread on that CPU and the core it is on (its SMT siblings) kept for it alone: every other thread of the process, the
-// game's included, is moved off that core now and every 250 ms (a thread of its own; new threads inherit their
-// creator's CPUs). On a 4-core CPU the game's ten job workers shared the render thread's core: its work per frame
-// 31.5 ms with them, 28.4 ms alone. Returns the CPU (-1: not done). Windows: -1.
-int KeepRenderCoreAlone();
+// The render thread (KYTY_RENDER_CORE=<cpu>, or auto: the lowest-numbered core of the performance class other than
+// CPU 0's, which takes most interrupts; 0 or off: not; default on the Steam Deck build: 2): the calling thread on that
+// CPU (Windows: on both CPUs of its core) and the core it is on (its SMT siblings) kept for it alone, every other
+// thread of the process, the game's included, kept off that core. Linux: they are moved off it now and every 250 ms
+// (a thread of its own; new threads inherit their creator's CPUs). Windows: the process's default CPU set is every
+// other CPU of the process, which every thread without a CPU set or mask of its own takes, those made later too. On a
+// 4-core CPU the game's ten job workers shared the render thread's core: its work per frame 31.5 ms with them, 28.4 ms
+// alone. `fallback` stands for an unset KYTY_RENDER_CORE (a caller's default, such as "auto"; null: unset); with
+// KYTY_RENDER_CPUS set it is not taken (the thread is placed). Returns the CPU (-1: not done).
+int KeepRenderCoreAlone(const char* fallback = nullptr);
+// The core KeepRenderCoreAlone kept because of its caller's `fallback` let go, on the thread it placed, as if it had
+// never been kept (a weave that could not start: the run goes on in mode 0). Windows: the default CPU set every CPU,
+// the thread's mask the process's, and every thread AvoidCpuList kept off the core given it back. Linux: the keeper
+// stopped, the thread on the process's CPUs, and every thread kept off the core given it back. A core KYTY_RENDER_CORE
+// asked for, or the Steam Deck build's default, stays.
+void ReleaseRenderCore();
+// The cores of the performance class (the highest efficiency class; every core where all are alike) the process may run
+// on, their logical CPUs, and all the logical CPUs it may run on (Windows: GetLogicalProcessorInformationEx; Linux: the
+// sysfs topology, the class from /sys/devices/cpu_core/cpus where there is one). 0s where not known.
+void CoreCounts(uint32_t& performance_cores, uint32_t& performance_logical, uint32_t& logical);
 // The calling thread above the normal priority of the game's threads (Windows: THREAD_PRIORITY_HIGHEST; Linux:
 // nice -10 where the nice limit allows, unless KYTY_LINUX_FAST_LOCKS=0): the render thread, which every frame waits for, is not time-sliced against them on its CPUs.
 void MakeCriticalThread();

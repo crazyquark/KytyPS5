@@ -11,10 +11,13 @@
 #include "live-trace-gpu.h"
 #include "native-resource-state.h"
 #include "async-upload.h"
+#include "write-guard.h"
 #include "parallel-pages.h"
 #include "readback-queue.h"
+#include "local-platform.h"
 #include "fresh-memory.h"
 #include "texture-offload.h"
+#include "weave.h"
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "vulkan-recording.h"
 #endif
@@ -135,6 +138,26 @@ uint64_t StagingRingSize(const GraphicContext& graphics) {
 	return (graphics.GetPhysicalDeviceProperties().deviceType == vk::PhysicalDeviceType::eIntegratedGpu ? 128 : 512) * MiB;
 }
 
+// The weave's views of the buffer cache, kept here rather than in it (there is one, GpuResourceManager's), written by
+// the GPU thread only while the weave is enabled (from the start-up gates on).
+// The pending readbacks as a weave thread reads them, written at each change of the slots (PublishGuestReadbacks)
+// under a sequence word, odd while it writes: each request's pages, or its bounds when it has more than PublishedPages
+// of them (begin, end pairs); PublishedReadbackOver reads them.
+constexpr size_t PublishedPages = 4, PublishedSlots = 32; // (BufferCache::GuestReadbackSlots, asserted at the write)
+struct PublishedReadbacks {
+	std::atomic<uint64_t>                                                             sequence {0};
+	std::atomic<uint32_t>                                                             active {0};
+	std::array<std::array<std::atomic<uint64_t>, PublishedPages * 2>, PublishedSlots> ranges {};
+};
+PublishedReadbacks g_published_readbacks;
+// Each registration change's span by its epoch, the last RegistrationLog of them (RegisteredOverSince; written by
+// ChangeRegister before the epoch's release).
+constexpr uint64_t RegistrationLog = 1024;
+struct LoggedRegistration {
+	uint64_t epoch = 0, address = 0, size = 0;
+};
+std::array<LoggedRegistration, RegistrationLog> g_registration_log {};
+
 } // namespace
 
 void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source,
@@ -176,6 +199,26 @@ struct BufferCache::GuestReadback {
 	// GPU-owned, so the reader faults again and reads the newer GPU state.
 	enum State : uint32_t { Pending, Copying, Detached };
 	std::atomic<uint32_t> state {Pending};
+	// Some of the request's pages hold bytes of [address, address + bytes): its bounds, then its pages. What a range
+	// asks of a pending request before it is finished (DrainGuestReadback) or answered (GuestReadbackOver).
+	[[nodiscard]] bool Holds(uint64_t address, uint64_t bytes) const {
+		if (address >= begin + size || (address < begin && bytes <= begin - address)) return false;
+		return std::ranges::any_of(pages, [&](const GuestRange& page) {
+			return address < page.End() && (address >= page.address || bytes > page.address - address);
+		});
+	}
+};
+
+// A freed range whose GPU-written bytes are on their way to guest memory (BeginFreedReadback): its pages, the bytes copied
+// (at their offsets in m_freed_ring), the graphics tick of the copies, and the bytes GPU work wrote since (`stale`).
+struct BufferCache::FreedReadback {
+	uint64_t                         begin = 0, size = 0;
+	uint64_t                         first = 0, last = 0;
+	std::vector<GuestReadback::Part> parts;
+	uint64_t                         ring_offset = 0, packed = 0, ring_end = 0;
+	uint64_t                         tick        = 0;
+	RangeSet                         stale;
+	RangeSet                         older_written; // (KYTY_FREED_READBACK_BYTE_GATE's counts: an older one's bytes written back)
 };
 
 // A value kept between calls on this thread for its storage (a vector's capacity): a call takes it out of `home` and
@@ -495,6 +538,7 @@ std::shared_ptr<BufferCache::GuestReadback> BufferCache::BeginGuestReadback(
 			LiveTrace::Event(LiveTrace::ReadbackTicks, address, size | request->tick << 32u);
 		m_guest_readbacks[slot] = request;
 		m_active_guest_readbacks |= 1u << slot;
+		if (Weave::Enabled()) PublishGuestReadbacks();
 		LiveCounters::Add(LiveCounters::AsyncReadbacks);
 		return request;
 	}
@@ -513,6 +557,7 @@ std::shared_ptr<BufferCache::GuestReadback> BufferCache::BeginGuestReadback(
 	// Subsequent accesses to this window must retire this request before proceeding.
 	m_guest_readbacks[slot] = request;
 	m_active_guest_readbacks |= 1u << slot;
+	if (Weave::Enabled()) PublishGuestReadbacks();
 	LiveCounters::Add(LiveCounters::AsyncReadbacks);
 	return request;
 }
@@ -587,6 +632,8 @@ static void LogGpuWriteWatch(uint64_t vaddr, uint64_t size) {
 // current tick, so its tick is only set at the next point between commands. Every GPU write
 // into a guest buffer is noted: shader writes, uploads, image copies and buffer joins.
 void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size) {
+	// (Bytes of a pending freed range written again: never written back from its copies.)
+	if (vaddr < m_freed_hi && m_freed_lo < vaddr + size) [[unlikely]] NoteFreedWrite(vaddr, size);
 	LogGpuWriteWatch(vaddr, size);
 	TraceGpuWrite(vaddr, size, m_scheduler.CurrentTick());
 	if (kyty_local_readback_queue_mode.load(std::memory_order_relaxed) == 0 || m_graphics.readback_queue == nullptr) {
@@ -739,11 +786,7 @@ void BufferCache::DrainGuestReadback(uint64_t address, uint64_t size, bool gpu_r
 	for (size_t slot = 0; slot < GuestReadbackSlots; ++slot) {
 		const auto& request = m_guest_readbacks[slot];
 		if (!request) continue;
-		if (address != 0 && (address >= request->begin + request->size ||
-		                    (address < request->begin && size <= request->begin - address))) continue;
-		if (address != 0 && std::ranges::none_of(request->pages, [&](const GuestRange& page) {
-			return address < page.End() && (address >= page.address || size > page.address - address);
-		})) continue;
+		if (address != 0 && !request->Holds(address, size)) continue;
 		FinishGuestReadback(slot, gpu_write && kyty_local_readback_detach_mode.load(std::memory_order_relaxed) != 0);
 	}
 }
@@ -759,6 +802,7 @@ void BufferCache::FinishGuestReadback(size_t slot, bool detach) {
 		LiveCounters::Add(LiveCounters::ReadbackDetaches);
 		m_guest_readbacks[slot].reset();
 		m_active_guest_readbacks &= ~(1u << slot);
+		if (Weave::Enabled()) PublishGuestReadbacks();
 		return;
 	}
 	if (!request->copied.load(std::memory_order_acquire)) {
@@ -782,6 +826,70 @@ void BufferCache::FinishGuestReadback(size_t slot, bool detach) {
 		m_memory_tracker.UnmarkRegionAsGpuModified(page.address, page.size);
 	m_guest_readbacks[slot].reset();
 	m_active_guest_readbacks &= ~(1u << slot);
+	if (Weave::Enabled()) PublishGuestReadbacks();
+}
+
+bool BufferCache::GuestReadbackOver(uint64_t vaddr, uint64_t size) const {
+	// (A weave thread: the slots are the GPU thread's and change under it; it reads their published copy.)
+	if (Weave::OffGpuThread()) return PublishedReadbackOver(vaddr, size);
+	if (!m_active_guest_readbacks) return false;
+	return std::ranges::any_of(m_guest_readbacks,
+	                           [&](const auto& request) { return request && request->Holds(vaddr, size); });
+}
+
+// The GPU thread, after each change of the readback slots while the weave is enabled (from start-up on, so the copy
+// is current whenever a worker runs, after a resume too): the pending requests as a seqlock, the sequence word odd
+// while the ranges are written. A request is published by its pages, or by its bounds past PublishedPages of them.
+void BufferCache::PublishGuestReadbacks() {
+	static_assert(PublishedSlots == GuestReadbackSlots);
+	auto&      published = g_published_readbacks;
+	const auto sequence  = published.sequence.load(std::memory_order_relaxed);
+	published.sequence.store(sequence + 1, std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_release);
+	published.active.store(m_active_guest_readbacks, std::memory_order_relaxed);
+	for (size_t slot = 0; slot < GuestReadbackSlots; ++slot) {
+		const auto& request = m_guest_readbacks[slot];
+		if (((m_active_guest_readbacks >> slot) & 1u) == 0 || !request) continue;
+		auto&      ranges   = published.ranges[slot];
+		const bool by_pages = request->pages.size() <= PublishedPages;
+		for (size_t i = 0; i < PublishedPages; ++i) {
+			uint64_t begin = 0, end = 0;
+			if (by_pages && i < request->pages.size()) {
+				begin = request->pages[i].address;
+				end   = request->pages[i].End();
+			} else if (!by_pages && i == 0) {
+				begin = request->begin;
+				end   = request->begin + request->size;
+			}
+			ranges[i * 2].store(begin, std::memory_order_relaxed);
+			ranges[i * 2 + 1].store(end, std::memory_order_relaxed);
+		}
+	}
+	published.sequence.store(sequence + 2, std::memory_order_release);
+}
+
+// A weave thread's GuestReadbackOver: the published ranges read whole between two equal even sequence words (a range
+// meeting a request's published pages or bounds is over it). Yes when the GPU thread kept writing through every try.
+bool BufferCache::PublishedReadbackOver(uint64_t vaddr, uint64_t size) const {
+	const auto& published = g_published_readbacks;
+	for (uint32_t attempt = 0; attempt < 64; ++attempt) {
+		const auto sequence = published.sequence.load(std::memory_order_acquire);
+		if ((sequence & 1u) != 0) continue;
+		bool       over   = false;
+		const auto active = published.active.load(std::memory_order_relaxed);
+		for (size_t slot = 0; slot < GuestReadbackSlots && !over; ++slot) {
+			if (((active >> slot) & 1u) == 0) continue;
+			const auto& ranges = published.ranges[slot];
+			for (size_t i = 0; i < PublishedPages && !over; ++i) {
+				const auto begin = ranges[i * 2].load(std::memory_order_relaxed);
+				const auto end   = ranges[i * 2 + 1].load(std::memory_order_relaxed);
+				over             = begin < end && vaddr < end && begin < vaddr + size;
+			}
+		}
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (published.sequence.load(std::memory_order_relaxed) == sequence) return over;
+	}
+	return true;
 }
 
 // All metadata and mapped reads belong to the GPU thread. A slot is reused only
@@ -1234,6 +1342,10 @@ void BufferCache::ChangeRegister(BufferId id) {
 		m_region_registrations[region].store(epoch, std::memory_order_release);
 		BdaDirtyRegions::Mark(region);
 	}
+	// While the weave is enabled, the change's span by its epoch (RegisteredOverSince), before the epoch is published.
+	if (Weave::Enabled())
+		g_registration_log[epoch % RegistrationLog] = {epoch, m_slot_buffers[id].CpuAddress(),
+		                                               m_slot_buffers[id].Size()};
 	m_registration_epoch.store(epoch, std::memory_order_release);
 	LiveCounters::Add(LiveCounters::BufferRegistrations);
 	auto& buffer = m_slot_buffers[id];
@@ -1851,7 +1963,8 @@ uint64_t BufferCache::DeleteUnmappedBuffers(uint64_t vaddr, uint64_t size) {
 // bytes copied on the GPU (as a join copies them; the BDA page table points at them), so the bytes copied are at most
 // the bytes freed. Its unmapped bytes are nobody's: their GPU-owned ones were read back when unmapped (InvalidateMemory),
 // and a buffer with some there left is kept as it is.
-uint64_t BufferCache::SplitUnmappedBuffers(uint64_t vaddr, uint64_t size, FreeBlocksQuery free_blocks, FreeBlockSplits* splits) {
+uint64_t BufferCache::SplitUnmappedBuffers(uint64_t vaddr, uint64_t size, FreeBlocksQuery free_blocks, FreeBlockSplits* splits,
+                                           bool read_back_over) {
 	if (m_resources == nullptr || size == 0 || UINT64_MAX - vaddr < size) return 0;
 	const auto            end = vaddr + size;
 	std::vector<BufferId> candidates;
@@ -1924,6 +2037,10 @@ uint64_t BufferCache::SplitUnmappedBuffers(uint64_t vaddr, uint64_t size, FreeBl
 			for (const auto& [address, bytes]: over) mapped.Subtract(address, bytes);
 			cut_pieces();
 			if (kept * 2 > stop - begin) continue;
+			if (!read_back_over && std::ranges::any_of(over, [&](const auto& block) {
+				    return m_memory_tracker.IsRegionGpuModified(block.first, block.second);
+			    }))
+				continue;
 			for (const auto& [address, bytes]: over) InvalidateMemory(address, bytes);
 			if (m_slot_buffers[id].is_deleted) continue;
 			over_free_blocks = true;
@@ -1974,17 +2091,374 @@ uint64_t BufferCache::SplitUnmappedBuffers(uint64_t vaddr, uint64_t size, FreeBl
 // (`free_blocks`, the allocator's lists) is cut to the rest or goes: with this block alone two of 300-360 MiB stayed over
 // the GPU heap's old blocks, joins growing them on (BDA-read buffers of 16 MiB or more 0.55 -> 1.0 GiB in 42 loads; with
 // the lists 0.54-0.86, no trend). 11-08, 16 GiB of RAM: buffers 1.5-1.9 GiB, Boletaria 60 fps; ~2 s of the GPU thread
-// an hour, the most for one block 27 ms (one of the GPU heap's, at a load).
+// an hour, the most for one block 27 ms (one of the GPU heap's, at a load). A range with GPU-written bytes is left pending
+// instead (BeginFreedReadback): no wait for them here.
 uint64_t BufferCache::DropFreedRange(uint64_t vaddr, uint64_t size, bool read_back, FreeBlocksQuery free_blocks,
                                      FreeBlockSplits* splits) {
 	if (size == 0 || UINT64_MAX - vaddr < size || !IsRegionRegistered(vaddr, size)) return 0;
 	if (read_back) {
+		static auto& async = LiveSwitch::Find("freed_readback_async", 1);
+		if (async.load(std::memory_order_relaxed) != 0 && BeginFreedReadback(vaddr, size)) return 0;
 		InvalidateMemory(vaddr, size);
 	} else {
 		DiscardGpuWrites(vaddr, size);
 	}
 	const auto deleted = DeleteUnmappedBuffers(vaddr, size);
 	return deleted + SplitUnmappedBuffers(vaddr, size, free_blocks, splits);
+}
+
+// KYTY_ENGINE_FREE_BUFFERS=1 (live freed_readback_async, default 1; 0: read back at the free, as before): a freed range's
+// GPU-written bytes taken without a wait. The read back at the free took a buffer made over the whole range (a lookup
+// over it joins every buffer in it) and a drain of the graphics queue for the download: 4-24 ms of the GPU thread for one
+// of the GPU heap's blocks at a world load, ~100 ms in 30 s of a player's walk (issue #368). Here the copies of the
+// GPU-written bytes of its pages go into the open command buffer from the buffers that hold them (the page table's owners)
+// into a ring in host memory (KYTY_FREED_READBACK_MB, default 128, 64 with 16 GiB of RAM or less; 0: off), and nothing
+// else changes: its pages stay GPU-owned and its buffers registered, so whatever uses the range before the copies completed finds it as with no free
+// (a fault reads it back, GPU work reads the buffers). Once they completed, while the GPU thread has nothing else to do
+// (ServiceFreedReadback), the copied bytes go back on the pages the GPU still owns, except those GPU work wrote since
+// (`stale`, from NoteGpuWrite: shader writes, uploads, joins, image copies, a speculation's committed writes), and the
+// range's buffers go as DropFreedRange's do. An image the GPU wrote over those bytes is not downloaded meanwhile
+// (TextureCache::SafeToDownload refuses over GPU-dirty buffer bytes), so its bytes reach guest memory after them, as with
+// the read back at the free. False (nothing done): read it back now.
+bool BufferCache::BeginFreedReadback(uint64_t vaddr, uint64_t size) {
+	// (128 MiB where the emulator has more than 16 GiB of RAM, else 64: an area load's burst of frees filled 64, and the
+	// next freed block of the GPU heap took the read back at the free, 9.6 ms.)
+	static const uint64_t capacity = []() -> uint64_t {
+		const char* value = std::getenv("KYTY_FREED_READBACK_MB");
+		if (value != nullptr && value[0] != '\0') return std::strtoull(value, nullptr, 10) * MiB;
+		return (LocalPlatform::EmulatorMemory() > (uint64_t {16} << 30u) ? 128 : 64) * MiB;
+	}();
+	const auto first = vaddr & ~(TRACKER_PAGE_SIZE - 1);
+	const auto last  = (vaddr + size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+	if (capacity == 0 || m_resources == nullptr || !m_memory_tracker.IsRegionGpuModified(first, last - first)) return false;
+	// (A guest readback of these pages under way writes back onto pages still GPU-owned: finished first.)
+	DrainGuestReadback(first, last - first);
+	const auto owner_at = [&](uint64_t at) -> Buffer* {
+		const BufferId owner = LoadOwner(m_page_table.Find(at >> PageTable::kPageBits)); // (one read: LoadOwner)
+		if (!owner) return nullptr;
+		auto& buffer = m_slot_buffers[owner];
+		return !buffer.is_deleted && buffer.IsInBounds(at, 1) ? &buffer : nullptr;
+	};
+	thread_local std::vector<DownloadCopy> copies_home;
+	ScratchValue                           copies_scratch(copies_home);
+	auto&                                  copies = *copies_scratch;
+	copies.clear();
+	bool unowned = false;
+	m_memory_tracker.ForEachDownloadRange<false>(first, last - first, [&](uint64_t address, uint64_t bytes) noexcept {
+		m_gpu_modified_ranges.ForEachIntersection(address, bytes, [&](RangeSet::Range range) {
+			for (uint64_t at = range.address, end = range.address + range.size; at < end && !unowned;) {
+				auto* owner = owner_at(at);
+				if (owner == nullptr) {
+					unowned = true;
+					break;
+				}
+				const auto next = std::min(end, owner->CpuAddress() + owner->Size());
+				copies.push_back({owner, owner->Offset(at), at, next - at});
+				at = next;
+			}
+		});
+	});
+	if (unowned || copies.empty()) return false;
+	// The copies' envelopes packed, one for envelopes of a buffer less than 64 KiB apart (BeginGuestReadback's).
+	struct Envelope {
+		Buffer*  buffer;
+		uint64_t source, size, cursor;
+	};
+	constexpr uint64_t                 Gap = 64 * 1024;
+	thread_local std::vector<Envelope> envelopes_home;
+	ScratchValue                       envelopes_scratch(envelopes_home);
+	auto&                              envelopes = *envelopes_scratch;
+	envelopes.clear();
+	std::vector<GuestReadback::Part> parts;
+	parts.reserve(copies.size());
+	uint64_t packed = 0;
+	for (const auto& copy: copies) {
+		const auto [source_begin, envelope_size] = DownloadEnvelope(copy);
+		if (!envelopes.empty() && copy.buffer == envelopes.back().buffer && source_begin >= envelopes.back().source &&
+		    source_begin <= envelopes.back().source + envelopes.back().size + Gap) {
+			auto&      envelope = envelopes.back();
+			const auto end      = std::max(envelope.source + envelope.size, source_begin + envelope_size);
+			packed += AlignDownload(end - envelope.source) - AlignDownload(envelope.size);
+			envelope.size = end - envelope.source;
+		} else {
+			envelopes.push_back({copy.buffer, source_begin, envelope_size, packed});
+			packed += AlignDownload(envelope_size);
+		}
+		parts.push_back({copy.address, copy.size, envelopes.back().cursor + copy.source_offset - envelopes.back().source});
+	}
+	// Room in the ring, in order (a range that does not fit before its end starts the next lap).
+	if (m_freed_readbacks.empty()) m_freed_ring_head = m_freed_ring_tail = 0;
+	uint64_t start = m_freed_ring_head;
+	if (start % capacity + packed > capacity) start += capacity - start % capacity;
+	if (packed > capacity || start + packed - m_freed_ring_tail > capacity) {
+		m_freed_counts.at_free++;
+		return false;
+	}
+	if (!m_freed_ring) {
+		m_freed_ring = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		                                        vk::BufferUsageFlagBits::eTransferDst, capacity);
+		SetVulkanObjectNameF(m_graphics.device, m_freed_ring->Handle(), "Kyty.FreedReadbacks");
+	}
+	m_freed_ring_head    = start + packed;
+	const uint64_t base  = start % capacity;
+	auto&          command = m_scheduler.Current();
+	command.EndRendering();
+	const auto native = command.Handle();
+	// (As FlushFeedbackBatch's barriers: what wrote the sources before the copies, the copies before the host's reads and
+	// what writes the sources next.)
+	vk::MemoryBarrier before {};
+	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostRead;
+	before.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion, 1, &before, 0, nullptr, 0,
+	                       nullptr);
+	thread_local std::vector<vk::BufferCopy> regions;
+	for (size_t i = 0; i < envelopes.size();) {
+		regions.clear();
+		size_t next = i;
+		for (; next < envelopes.size() && envelopes[next].buffer == envelopes[i].buffer; ++next)
+			regions.push_back({envelopes[next].source, base + envelopes[next].cursor, envelopes[next].size});
+		native.copyBuffer(envelopes[i].buffer->Handle(), m_freed_ring->Handle(), static_cast<uint32_t>(regions.size()),
+		                  regions.data());
+		i = next;
+	}
+	vk::MemoryBarrier after {};
+	after.srcAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+	                       vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
+	auto entry = std::make_unique<FreedReadback>();
+	entry->begin       = vaddr;
+	entry->size        = size;
+	entry->first       = first;
+	entry->last        = last;
+	entry->ring_offset = base;
+	entry->packed      = packed;
+	entry->ring_end    = m_freed_ring_head;
+	entry->tick        = m_scheduler.CurrentTick();
+	for (auto& part: parts) part.offset += base;
+	entry->parts = std::move(parts);
+	m_freed_readbacks.push_back(std::move(entry));
+	m_freed_lo = std::min(m_freed_lo, first);
+	m_freed_hi = std::max(m_freed_hi, last);
+	m_freed_counts.pending++;
+	m_freed_counts.pending_bytes += packed;
+	// The range's regions with no GPU-written page CPU-owned now, as the read back at the free made them (the next owner's
+	// writes take no fault there); the others once the bytes went back.
+	m_memory_tracker.InvalidateRegion(vaddr, size, [] {});
+	return true;
+}
+
+void BufferCache::NoteFreedWrite(uint64_t vaddr, uint64_t size) {
+	const auto end = vaddr + size;
+	for (auto& entry: m_freed_readbacks) {
+		if (vaddr >= entry->last || end <= entry->first) continue;
+		const auto from = std::max(vaddr, entry->first), to = std::min(end, entry->last);
+		entry->stale.Add(from, to - from);
+	}
+}
+
+void BufferCache::UpdateFreedBounds() {
+	m_freed_lo = UINT64_MAX;
+	m_freed_hi = 0;
+	for (const auto& entry: m_freed_readbacks) {
+		m_freed_lo = std::min(m_freed_lo, entry->first);
+		m_freed_hi = std::max(m_freed_hi, entry->last);
+	}
+}
+
+bool BufferCache::FreedReadbackReady() {
+	return !m_freed_readbacks.empty() && m_scheduler.IsFree(m_freed_readbacks.front()->tick);
+}
+
+bool BufferCache::FreedReadbackSubmitted() const {
+	return !m_freed_readbacks.empty() && m_freed_readbacks.front()->tick < m_scheduler.CurrentTick();
+}
+
+bool BufferCache::ServiceFreedReadback(FreeBlocksQuery free_blocks, FreeBlockSplits* splits, uint64_t* let_go) {
+	if (!FreedReadbackReady()) return false;
+	const std::unique_ptr<FreedReadback> entry = std::move(m_freed_readbacks.front());
+	m_freed_readbacks.pop_front();
+	m_freed_ring_tail = entry->ring_end;
+	UpdateFreedBounds();
+	m_freed_counts.serviced++;
+	// (A texture's download recorded before the copies writes back first, as for a guest readback. One of an image over
+	// these bytes waits for them: TextureCache::SafeToDownload refuses while they are GPU-dirty, so an image the GPU wrote
+	// there reaches guest memory after them, as with the read back at the free.)
+	m_scheduler.WaitPriorityOperations(entry->tick);
+	m_freed_ring->Invalidate(entry->ring_offset, entry->packed);
+	const uint8_t* ring = m_freed_ring->Mapped().data();
+	// The bytes written back, merged in address order (the parts are).
+	thread_local std::vector<RangeSet::Range> written_home;
+	ScratchValue                              written_scratch(written_home);
+	auto&                                     written = *written_scratch;
+	written.clear();
+	uint64_t   skipped = 0;
+	const auto write   = [&](const GuestReadback::Part& part, uint64_t from, uint64_t to) {
+		if (from >= to) return;
+		LibKernel::Memory::WriteBacking(from, ring + part.offset + (from - part.address), to - from, "freed");
+		if (Scout::Running()) Scout::NoteHostWrite(from, to - from, true);
+		m_freed_counts.written_bytes += to - from;
+		if (!written.empty() && written.back().address + written.back().size == from)
+			written.back().size += to - from;
+		else
+			written.push_back({from, to - from});
+	};
+	// KYTY_FREED_READBACK_BYTE_GATE (default 1, every mode; 0: the page gate alone, as before; read once): the bytes of a
+	// page the GPU owns go back only where they are still GPU-written themselves (m_gpu_modified_ranges). A page's GPU bit
+	// does not say which of its bytes the GPU owns: a page given to the CPU since the free (a fault's readback, a memmove's
+	// DiscardGpuWrites) and then written by the CPU and again in part by GPU work is GPU-owned again as a whole page, and
+	// `stale` holds only the GPU's new bytes, so the page gate put the copies' old bytes over the CPU's new ones on the
+	// rest of it (a reused block: a header the game writes, a tail a dispatch writes). Every path that gives GPU-written
+	// bytes to the CPU takes them out of m_gpu_modified_ranges, and the one that adds them (ObtainBuffer) notes them in
+	// `stale` too: a byte still in it and not in `stale` holds what the GPU wrote before the free. One range-set lookup per
+	// part (its runs clipped to the pages the page gate passes), while the GPU thread has nothing else to do.
+	static const bool byte_gate = [] {
+		const char* value = std::getenv("KYTY_FREED_READBACK_BYTE_GATE");
+		const bool  on    = value == nullptr || value[0] != '0';
+		std::printf("Engine frees: a freed range's bytes written back only where the GPU still owns them byte by byte: %s "
+		            "(KYTY_FREED_READBACK_BYTE_GATE=%s)\n",
+		            on ? "on" : "off", on ? "0 turns it off" : "0");
+		std::fflush(stdout);
+		return on;
+	}();
+	// [from, to) less the bytes GPU work wrote since, run by run.
+	const auto for_each_fresh = [&](uint64_t from, uint64_t to, auto&& func) {
+		entry->stale.ForEachIntersection(from, to - from, [&](RangeSet::Range range) {
+			if (from < range.address) func(from, range.address);
+			from = range.address + range.size;
+		});
+		if (from < to) func(from, to);
+	};
+	thread_local std::vector<RangeSet::Range> owned_home;
+	ScratchValue                              owned_scratch(owned_home);
+	auto&                                     owned = *owned_scratch;
+	// Bytes the page gate wrote that the byte gate leaves: CPU-owned since the free (the first 16 runs logged), or written
+	// back already by an older pending entry over the same bytes (`older_written`: the same bytes, as GPU work wrote none
+	// between the two frees, else the older one's `stale` held them; counted apart, not logged).
+	static uint32_t refused_logged = 0; // (GPU thread)
+	const auto      refuse_cpu     = [&](uint64_t from, uint64_t to) {
+		m_freed_counts.refused_bytes += to - from;
+		if (refused_logged >= 16) return;
+		++refused_logged;
+		std::printf("Engine frees: freed bytes not written back at 0x%llx (%llu bytes, page 0x%llx, freed at tick %llu): "
+		            "CPU-owned since the free, the page GPU-written again (KYTY_FREED_READBACK_BYTE_GATE; %u of the first 16)\n",
+		            static_cast<unsigned long long>(from), static_cast<unsigned long long>(to - from),
+		            static_cast<unsigned long long>(from & ~(TRACKER_PAGE_SIZE - 1)),
+		            static_cast<unsigned long long>(entry->tick), refused_logged);
+		std::fflush(stdout);
+	};
+	const auto refuse = [&](uint64_t from, uint64_t to) {
+		entry->older_written.ForEachIntersection(from, to - from, [&](RangeSet::Range range) {
+			if (from < range.address) refuse_cpu(from, range.address);
+			m_freed_counts.older_bytes += range.size;
+			from = range.address + range.size;
+		});
+		if (from < to) refuse_cpu(from, to);
+	};
+	// The part's runs still GPU-written (`owned`, looked up once a part), from `owned_next` on: the ones before ended
+	// before the pages already passed (the pages come in address order).
+	size_t owned_next = 0;
+	// [from, to) of a part on pages the GPU owns, less the bytes GPU work wrote since (and with the byte gate, those no
+	// longer GPU-written).
+	const auto write_fresh = [&](const GuestReadback::Part& part, uint64_t from, uint64_t to) {
+		if (!byte_gate) {
+			entry->stale.ForEachIntersection(from, to - from, [&](RangeSet::Range range) {
+				write(part, from, range.address);
+				skipped += range.size;
+				from = range.address + range.size;
+			});
+			write(part, from, to);
+			return;
+		}
+		uint64_t   fresh       = 0; // (written or refused: the bytes the page gate wrote)
+		const auto write_owned = [&](uint64_t a, uint64_t b) {
+			write(part, a, b);
+			fresh += b - a;
+		};
+		const auto refuse_fresh = [&](uint64_t a, uint64_t b) {
+			refuse(a, b);
+			fresh += b - a;
+		};
+		while (owned_next < owned.size() && owned[owned_next].address + owned[owned_next].size <= from) ++owned_next;
+		uint64_t at = from;
+		for (size_t i = owned_next; i < owned.size() && owned[i].address < to; ++i) {
+			const auto begin = std::max(owned[i].address, from), end = std::min(owned[i].address + owned[i].size, to);
+			if (at < begin) for_each_fresh(at, begin, refuse_fresh);
+			for_each_fresh(begin, end, write_owned);
+			at = end;
+		}
+		if (at < to) for_each_fresh(at, to, refuse_fresh);
+		skipped += (to - from) - fresh; // (`stale`'s, as the page gate counts them)
+	};
+	for (const auto& part: entry->parts) {
+		if (byte_gate) {
+			owned.clear();
+			owned_next = 0;
+			const std::shared_lock lock(m_gpu_modified_mutex);
+			m_gpu_modified_ranges.ForEachIntersection(part.address, part.size, [&](RangeSet::Range range) { owned.push_back(range); });
+		}
+		// Only on pages the GPU still owns: a fault's readback gave the others to the CPU, which may have written them since.
+		if (m_memory_tracker.IsRegionFullyGpuModified(part.address, part.size)) {
+			write_fresh(part, part.address, part.address + part.size);
+			continue;
+		}
+		for (uint64_t at = part.address, end = part.address + part.size; at < end;) {
+			const auto next = std::min((at & ~(TRACKER_PAGE_SIZE - 1)) + TRACKER_PAGE_SIZE, end);
+			if (m_memory_tracker.IsRegionFullyGpuModified(at, next - at))
+				write_fresh(part, at, next);
+			else
+				skipped += next - at;
+			at = next;
+		}
+	}
+	m_freed_counts.stale_bytes += skipped;
+	// (The byte gate's counts: the bytes written back here, on the pending entries over them, which refuse them then as
+	// written back already, not as CPU-owned.)
+	if (byte_gate && !written.empty()) {
+		const auto low = written.front().address, high = written.back().address + written.back().size;
+		for (auto& later: m_freed_readbacks) {
+			if (high <= later->first || later->last <= low) continue;
+			for (const auto& range: written) {
+				const auto from = std::max(range.address, later->first), to = std::min(range.address + range.size, later->last);
+				if (from < to) later->older_written.Add(from, to - from);
+			}
+		}
+	}
+	if (!written.empty()) {
+		{
+			const std::unique_lock lock(m_gpu_modified_mutex);
+			m_gpu_modified_ranges.SubtractSorted(written);
+			++m_gpu_coverage_epoch;
+		}
+		// The pages with no GPU-written byte left are the CPU's again.
+		for (const auto& range: written) {
+			const auto page_begin = range.address & ~(TRACKER_PAGE_SIZE - 1);
+			const auto page_end   = (range.address + range.size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+			if (!m_gpu_modified_ranges.Intersects(page_begin, page_end - page_begin)) {
+				m_memory_tracker.UnmarkRegionAsGpuModified(page_begin, page_end - page_begin);
+				continue;
+			}
+			for (uint64_t page = page_begin; page < page_end; page += TRACKER_PAGE_SIZE)
+				if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE))
+					m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
+		}
+	}
+	// (Unmapped since: UnmapMemory let its buffers go.)
+	if (m_resources == nullptr || !m_resources->IsMapped(entry->begin, entry->size)) return true;
+	// GPU-written bytes left inside it (not only on a page it shares with its neighbours): GPU work wrote it again, it is in
+	// use again.
+	const auto inner_first = (entry->begin + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+	const auto inner_last  = (entry->begin + entry->size) & ~(TRACKER_PAGE_SIZE - 1);
+	if (inner_first < inner_last && m_memory_tracker.IsRegionGpuModified(inner_first, inner_last - inner_first)) {
+		m_freed_counts.kept++;
+		return true;
+	}
+	m_memory_tracker.InvalidateRegion(entry->begin, entry->size, [] {}); // (CPU-owned where no GPU-written page is left)
+	const auto deleted = DeleteUnmappedBuffers(entry->begin, entry->size);
+	*let_go += deleted + SplitUnmappedBuffers(entry->begin, entry->size, free_blocks, splits, false);
+	return true;
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
@@ -2159,6 +2633,17 @@ BufferId BufferCache::RegisteredBuffer(uint64_t vaddr, uint64_t size) {
 	return buffer != nullptr && buffer->IsInBounds(vaddr, size) ? owner : BufferId {};
 }
 
+std::pair<const Buffer*, BufferId> BufferCache::FindLiveBuffer(uint64_t vaddr, uint64_t size) const {
+	if (vaddr == 0 || !GuestRange {vaddr, size}.Valid()) return {nullptr, BufferId {}};
+	// (A weave worker's lookup, unlocked: the entry read once (LoadOwner), and an unregister marks the buffer deleted
+	// before its slot is retired; the slot is erased only once no worker inside a draw may hold it, EraseRetired.)
+	const BufferId owner = LoadOwner(m_page_table.Find(vaddr >> PageTable::kPageBits)); // (one read: LoadOwner)
+	if (!owner) return {nullptr, BufferId {}};
+	const auto* buffer = m_slot_buffers.try_get(owner);
+	if (buffer == nullptr || buffer->is_deleted || !buffer->IsInBounds(vaddr, size)) return {nullptr, BufferId {}};
+	return {buffer, owner};
+}
+
 BufferId BufferCache::FindBufferSpec(uint64_t vaddr, uint64_t size) {
 	if (vaddr == 0) {
 		return NULL_BUFFER_ID;
@@ -2172,7 +2657,12 @@ BufferId BufferCache::FindBufferSpec(uint64_t vaddr, uint64_t size) {
 		const auto* buffer = m_slot_buffers.try_get(owner);
 		if (buffer == nullptr) return Spec::Refuse("buffer registration (unregistered meanwhile)"), NULL_BUFFER_ID;
 		if (buffer->IsInBounds(vaddr, size)) {
-			if (!Spec::t_no_range) Spec::Current()->NoteBufferRange(vaddr, size); // (spec_reloc_refs: the caller records it)
+			if (!Spec::t_no_range) {
+				auto* spec = Spec::Current();
+				spec->NoteBufferRange(vaddr, size); // (spec_reloc_refs: the caller records it)
+				// (Its callers record the buffer's handle (dispatch-indirect arguments): never relocated.)
+				spec->NoteUnrel(vaddr, size);
+			}
 			return owner;
 		}
 	}
@@ -2421,6 +2911,33 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	}
 	Register(id);
 	return id;
+}
+
+BufferCache::RelocUpload BufferCache::UploadRelocated(BufferId id, uint64_t vaddr, uint64_t size) {
+	auto* buffer = GetBufferIfLive(id);
+	EXIT_IF(buffer == nullptr || !buffer->IsInBounds(vaddr, size));
+	// (The commit's thread, the GPU thread, outside any speculative translation: else refused, nothing done.)
+	if (!GuestGpu::IsGpuThread() || Spec::Current() != nullptr) return RelocUpload::Refused;
+	// GPU-written bytes over the range (written by work recorded before this point and the pages GPU-owned, or exact
+	// ranges): the in-order read takes the device's bytes there, which the live buffer may not hold. Refused.
+	if (m_memory_tracker.IsRegionGpuModified(vaddr, size) || m_gpu_modified_ranges.Intersects(vaddr, size))
+		return RelocUpload::Refused;
+	// A guest readback pending over it (its pages GPU-owned until it lands): refused, never drained here.
+	if (m_active_guest_readbacks != 0)
+		for (const auto& request: m_guest_readbacks) {
+			if (!request || vaddr >= request->begin + request->size || (vaddr < request->begin && size <= request->begin - vaddr))
+				continue;
+			if (std::ranges::any_of(request->pages, [&](const GuestRange& page) {
+				    return vaddr < page.End() && (vaddr >= page.address || size > page.address - vaddr);
+			    }))
+				return RelocUpload::Refused;
+		}
+	// Texture bytes the offload must bring back or wait for (a flush of the open buffer, a restore): refused.
+	if (TextureOffload::MustWaitBeforeRead(vaddr, size) || TextureOffload::Overlaps(vaddr, size)) return RelocUpload::Refused;
+	// (ObtainBuffer's for a read, not texel: DrainGuestReadback returns for a read-only binding, then its buffer path.)
+	TouchBuffer(*buffer);
+	(void)SynchronizeBuffer(*buffer, vaddr, size, false, false);
+	return m_memory_tracker.IsRegionCpuModified(vaddr, size) ? RelocUpload::StillDirty : RelocUpload::Uploaded;
 }
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
@@ -2692,12 +3209,31 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 		for (const auto& copy: copies)
 			queued = queued && LibKernel::Memory::TryGetBackingPointer(buffer.CpuAddress() + copy.dstOffset, copy.size);
 		for (const auto& item: deferred) {
-			if (queued) {
+			if (queued && item.written) {
+				// KYTY_SPEC_PROTECT_ASYNC: a written buffer's arm, ahead of its copies as the others; its job leaves a no
+				// access still pending on the GPU thread to that flush (RegionManager::ApplyDeferredWrittenProtection).
+				LiveCounters::Add(LiveCounters::Wa1Queued);
+				PageManager::NoteWrittenArmQueued(); // (the GPU thread keeps the pages' marks until the job ran)
+				AsyncUpload::Get().PushProtection(
+				    [](void* manager, uint64_t address, uint64_t size) {
+					    static_cast<RegionManager*>(manager)->ApplyDeferredWrittenProtection(address, size);
+				    },
+				    item.manager, item.address, item.size, item.address, item.size,
+				    // (KYTY_SPEC_UPLOAD_PIPE: `count` of them over adjacent ranges as one; never with a read-only buffer's.)
+				    [](void* manager, uint64_t address, uint64_t size, uint64_t count) {
+					    static_cast<RegionManager*>(manager)->ApplyDeferredWrittenProtections(address, size,
+					                                                                          static_cast<uint32_t>(count));
+				    });
+			} else if (queued) {
 				AsyncUpload::Get().PushProtection(
 				    [](void* manager, uint64_t address, uint64_t size) {
 					    static_cast<RegionManager*>(manager)->ApplyDeferredProtection(address, size);
 				    },
-				    item.manager, item.address, item.size, item.address, item.size);
+				    item.manager, item.address, item.size, item.address, item.size,
+				    // (KYTY_SPEC_UPLOAD_PIPE: `count` of them over adjacent ranges as one.)
+				    [](void* manager, uint64_t address, uint64_t size, uint64_t count) {
+					    static_cast<RegionManager*>(manager)->ApplyDeferredProtections(address, size, static_cast<uint32_t>(count));
+				    });
 			} else {
 				item.manager->ApplyDeferredProtection(item.address, item.size);
 			}
@@ -2770,6 +3306,17 @@ void BufferCache::EnsureBdaReadable(std::span<const GuestRange> ranges) {
 	}
 }
 
+bool BufferCache::BdaHeadHeld(const GuestRange& range) const {
+	constexpr uint64_t HeadBytes = uint64_t {64} << 10u; // (EnsureBdaReadable's)
+	if (range.size == 0) return true;
+	const auto last = (range.address + std::min(range.size, HeadBytes) - 1) >> PageTable::kPageBits;
+	for (auto page = range.address >> PageTable::kPageBits; page <= last; ++page) {
+		const BufferId owner = LoadOwner(m_page_table.Find(page)); // (one read: LoadOwner)
+		if (!owner) return false;
+	}
+	return true;
+}
+
 void BufferCache::EnsureBufferContents(uint64_t vaddr, uint64_t size) {
 	if (auto* spec = ::kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0 ? Spec::Current() : nullptr) {
 		// Made current when the speculative translation is committed (an earlier segment's guest memory writes
@@ -2783,6 +3330,12 @@ void BufferCache::EnsureBufferContents(uint64_t vaddr, uint64_t size) {
 	auto&      buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
+}
+
+void BufferCache::SynchronizeAtTurn(uint64_t vaddr, uint64_t size) {
+	// (EnsureBufferContents' mode-0 body is a read's, and the weave runs only while KYTY_SPECULATE is 0. The range's
+	// buffer is the one the worker found, as the strand's registration test proved before its actions.)
+	EnsureBufferContents(vaddr, size);
 }
 
 void BufferCache::EnsureTexelContents(uint64_t vaddr, uint64_t size) {
@@ -2890,7 +3443,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferSpec(Spec::State& spec, ui
 	else if (m_memory_tracker.IsRegionCpuModified(vaddr, size) || spec.JournalIntersects(vaddr, size))
 		spec.NoteCurrent(vaddr, size);
 	if (spec.touched_buffers.empty() || spec.touched_buffers.back() != *owner) spec.touched_buffers.push_back(*owner);
-	if (!Spec::t_no_range) spec.NoteBufferRange(vaddr, size); // (spec_reloc_refs: the caller records it)
+	if (!Spec::t_no_range) {
+		spec.NoteBufferRange(vaddr, size); // (spec_reloc_refs: the caller records it)
+		// (A buffer reference the commit cannot relocate: not a V# (patched by its entry), not the table path's index
+		// buffer or draw arguments (recorded as relocatable packets).)
+		if (Spec::t_reloc_scope == 0) spec.NoteUnrel(vaddr, size);
+	}
 	return {buffer, buffer->Offset(vaddr)};
 }
 
@@ -2933,6 +3491,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			InvalidateCopyFeedback(vaddr, size);
 			NoteGpuWrite(vaddr, size);
 			Spec::NoteGpuWrite(vaddr, size);
+			// (No change-ring mark for the weave: the range stayed GPU-written since the write below that made this memo
+			// and marked it, since every give-back moves m_gpu_coverage_epoch, so no worker's read of it could pass.)
 			LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWrites, 1);
 			LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWriteBytes, size);
 			return {buffer, buffer->Offset(vaddr)};
@@ -2956,6 +3516,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 		NoteGpuWrite(vaddr, size);
 		Spec::NoteGpuWrite(vaddr, size);
+		// (While workers run: the scout's change ring marks the range GPU-written, which the weave's open tests a
+		// parcel's pages against; the tickets' test passes over the mark.)
+		if (Weave::Active() && Scout::Running()) Scout::NoteGpuMark(vaddr, size);
 		LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWrites, 1);
 		LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWriteBytes, size);
 		memo = {vaddr, size, RegistrationEpoch(), m_gpu_coverage_epoch, id, is_texel_buffer};
@@ -3060,7 +3623,11 @@ void BufferCache::QueueImageProtects(std::span<const StagingPiece> copied, bool 
 		    [](void* manager, uint64_t address, uint64_t bytes) {
 			    static_cast<PageManager*>(manager)->SyncProtection(address, bytes);
 		    },
-		    m_image_protect_manager, range.address, range.size, range.address, range.size);
+		    m_image_protect_manager, range.address, range.size, range.address, range.size,
+		    // (KYTY_SPEC_UPLOAD_PIPE: adjacent ones as one; it reads each page's watchers when it runs.)
+		    [](void* manager, uint64_t address, uint64_t bytes, uint64_t) {
+			    static_cast<PageManager*>(manager)->SyncProtection(address, bytes);
+		    });
 	}
 	m_image_protects.clear();
 }
@@ -3084,7 +3651,7 @@ bool BufferCache::PushImageStagingCopies(uint8_t* staging, uint64_t vaddr, uint6
 	// Partly unmapped (a texture pool with released layers): the worker reads the mapped
 	// parts; the render thread copied hundreds of MiB here synchronously before.
 	AsyncUpload::Get().PushCall(ReadMappedOrZeroCall, reinterpret_cast<void*>(vaddr),
-	                            reinterpret_cast<uint64_t>(staging), size, vaddr, size);
+	                            reinterpret_cast<uint64_t>(staging), size, vaddr, size, AsyncUpload::Worker::JobKind::Read);
 	return false;
 }
 
@@ -3169,7 +3736,8 @@ std::pair<Buffer*, uint64_t> BufferCache::StageImagePieces(const std::vector<Sta
 		// when memory is mapped there (TextureCache::MapMemory).
 		if (async) {
 			AsyncUpload::Get().PushCall(ReadMappedOrZeroCall, reinterpret_cast<void*>(piece.vaddr),
-			                            reinterpret_cast<uint64_t>(target), piece.size, piece.vaddr, piece.size);
+			                            reinterpret_cast<uint64_t>(target), piece.size, piece.vaddr, piece.size,
+			                            AsyncUpload::Worker::JobKind::Read);
 			queued = true;
 			continue;
 		}
@@ -3208,6 +3776,13 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		return;
 	}
 
+	// spec_copy_image_refuse: a speculation's GPU fill over image memory, as its GPU copy below (behind the plain global:
+	// mode 0, no thread-local read).
+	if (::kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0 && Spec::Current() != nullptr &&
+	    Spec::CopyImageRefuseOn() && m_texture_cache.HasTrackedDataOverlap(vaddr, size)) {
+		LiveCounters::Add(LiveCounters::SpecFillIntoImageN);
+		return Spec::Refuse("GPU fill over an image");
+	}
 	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size, "fill");
 	const auto id          = FindBuffer(vaddr, size);
 	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true, id);
@@ -3234,15 +3809,38 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		if (spec != nullptr) {
 			// A speculative translation's copy is made at its commit, in order with its other guest memory writes,
 			// between ranges no GPU work wrote (speculation-state.h: work that writes them stops the commit first).
+			// spec_copy_image_refuse (Spec::CopyImageRefuseOn): not over image memory. Journaled, it lands in the
+			// segment's After, after its own work, which no binding test of the image saw coming (none asks the journal):
+			// in order the copy dirties the image first and the binding uploads it. Refused, a dispatch's linear copy
+			// (DemonsSouls TryLinearCopy) is a hole, made in order; the work after it, translated with the image clean,
+			// stops at its commit (spec_set_cpu_dirty_stop). A DMA_DATA or COPY_DATA packet is no hole (Speculation's
+			// IsHole): the speculation ends at it, and the GPU thread translates on from it in order.
+			if (Spec::CopyImageRefuseOn()) {
+				LiveCounters::Add(LiveCounters::SpecCopyJournaledN);
+				if (m_texture_cache.HasTrackedDataOverlap(dst_vaddr, size)) {
+					LiveCounters::Add(LiveCounters::SpecCopyIntoImageN);
+					return Spec::Refuse("journaled copy over an image");
+				}
+			}
 			spec->NoteCpuCopy(src_vaddr, size);
 			spec->NoteCpuCopy(dst_vaddr, size);
 			spec->Journal(dst_vaddr, src_vaddr, static_cast<uint32_t>(size), true);
 			return;
 		}
 		CopyGuestMemory(dst_vaddr, src_vaddr, size);
+		// (While workers run: the copy this thread made, which the weave compares with the reader's record of it.)
+		if (Weave::Active()) Weave::t_copy_done = {.dst = dst_vaddr, .src = src_vaddr, .bytes = size, .path = 1};
 		return;
 	}
+	if (Weave::Active()) Weave::t_copy_done = {.dst = dst_vaddr, .src = src_vaddr, .bytes = size, .path = 2};
 
+	// spec_copy_image_refuse: nor a GPU copy over image memory. A speculation's InvalidateMemoryFromGPU only notes the
+	// range, replayed in its segment's Before, after the commit's image checks ("GPU work wrote an image it uses"): an
+	// image the segment binds after the copy was recorded without the upload the normal path's binding makes.
+	if (spec != nullptr && dst_memory && Spec::CopyImageRefuseOn() && m_texture_cache.HasTrackedDataOverlap(dst_vaddr, size)) {
+		LiveCounters::Add(LiveCounters::SpecGpuCopyIntoImageN);
+		return Spec::Refuse("GPU copy over an image");
+	}
 	auto& command = m_scheduler.Current();
 	if (dst_memory) {
 		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size, "copy");
@@ -3278,6 +3876,44 @@ static void DrainCopyDestination(uint64_t vaddr, uint64_t size) {
 	if (drain.load(std::memory_order_relaxed) != 0) AsyncUpload::DrainRange(vaddr, size);
 }
 
+// KYTY_SPEC_LABEL_KNOWN_WRITER: CopyGuestMemory's keep-protection write for the GPU thread's other writes into watched
+// pages (a commit's labels, WRITE_DATA and end-of-pipe labels, a linear copy's CPU-dirty runs), which faulted: the write
+// window released the memory tracker's watch, and the next upload of the covering buffer armed it again (~36 pairs a
+// frame on the GPU thread in play). Exact, as the fault would have it: the images over the range invalidated first
+// (TextureCache::InvalidateMemory: pending downloads released, CPU aliases invalidated), the pages CPU-dirty
+// (MarkRegionAsCpuDirtyKeepProtection: the epoch, the dirty clock and the BDA mark move as ChangeState moves them; only
+// the written pages, where the window took up to 16), the bytes in the backing view (the guest's view shows them: the
+// same memory; fresh granules marked written there, TryWrite*Backing; an offload's range given back first). The watch
+// stays: the guest CPU's next write to the pages faults and drops it as for any dirty page, and the next upload finds
+// them protected already. Not taken, the caller's write as before: no watcher on the range (it does not fault); a write
+// guard on a page (its protection is not the page manager's); a read watcher (GPU-written bytes to read back first, an
+// offload's hold, a read guard); a view a partial unmap is mapping again; GPU-modified pages (only this thread marks
+// them, so a range found unmodified stays so until the write); no single backing mapping for the range.
+bool BufferCache::WriteGuestKnownWriter(uint64_t vaddr, const void* data, uint64_t size, bool source_in_guest) {
+	static auto& on = LiveSwitch::Find("spec_label_known_writer", ModeToggle::Default("spec_label_known_writer"));
+	if (on.load(std::memory_order_relaxed) == 0 || !GuestGpu::IsGpuThread() || m_resources == nullptr || data == nullptr ||
+	    size == 0 || !GuestRange {vaddr, size}.Valid())
+		return false;
+	uint64_t first = 0, end = 0;
+	if (!m_resources->WatchedSpan(vaddr, size, &first, &end) || WriteGuard::GuardedBacking(vaddr, size) != nullptr ||
+	    Libs::LibKernel::Memory::ReadFaults(vaddr, size) || Libs::LibKernel::Memory::InRemapWindow(vaddr) ||
+	    Libs::LibKernel::Memory::InRemapWindow(vaddr + size - 1) || m_memory_tracker.IsRegionGpuModified(vaddr, size))
+		return false;
+	// (A source in guest memory read here, its faults served outside the backing write: GuardedWrite's order.)
+	if (source_in_guest) {
+		thread_local std::vector<uint8_t> bytes;
+		bytes.resize(size);
+		std::memcpy(bytes.data(), data, size);
+		data = bytes.data();
+	}
+	// (As the write fault would: the images over the pages first.)
+	m_texture_cache.InvalidateMemory(vaddr, size);
+	if (!m_memory_tracker.MarkRegionAsCpuDirtyKeepProtection(vaddr, size)) return false;
+	// (Not GPU-modified: no data writer writes these pages, so the CPU-owned writer first, as WriteGuardedBacking.)
+	return Libs::LibKernel::Memory::TryWriteCpuBacking(vaddr, data, size) ||
+	       Libs::LibKernel::Memory::TryWriteBacking(vaddr, data, size);
+}
+
 void BufferCache::CopyGuestMemory(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size) {
 	// The game's linear copies mostly rewrite what the destination already holds (95% of the bytes in the fixed
 	// scene): only the destination pages whose bytes differ are written, so the others stay clean (no upload of their
@@ -3301,18 +3937,26 @@ void BufferCache::CopyGuestMemory(uint64_t dst_vaddr, uint64_t src_vaddr, uint64
 			    (Libs::LibKernel::Memory::TryWriteCpuBacking(address, from, bytes) ||
 			     Libs::LibKernel::Memory::TryWriteBacking(address, from, bytes))) {
 				parts.Note();
-				if (Scout::Running()) Scout::NoteHostWrite(address, bytes);
+				// (A linear copy's write, so noted: the weave's ring test passes over it for a parcel that read through
+				// the copy.)
+				if (Scout::Running()) Scout::NoteHostWrite(address, bytes, false, /*copy=*/true);
 				return;
 			}
 			// (Memory the backing view does not hold: written through the guest's view, unprotected first.)
 			InvalidateMemory(address, bytes);
+		} else if (WriteGuestKnownWriter(address, from, bytes)) {
+			// (KYTY_SPEC_LABEL_KNOWN_WRITER: CPU-dirty pages still watched, written the way above since their upload, are
+			// written the same way again, their epoch moved by the mark: no write fault releasing the watch.)
+			parts.Note();
+			if (Scout::Running()) Scout::NoteHostWrite(address, bytes);
+			return;
 		}
 		// (Pages CPU-dirty already change no state: their epoch moves, a copy of their bytes taken meanwhile is
 		// stale. A linear copy is a dispatch, no point the observation epoch moves at.)
 		m_memory_tracker.NoteHostWrite(address, bytes);
 		std::memcpy(reinterpret_cast<void*>(address), from, bytes);
 		parts.Note();
-		if (Scout::Running()) Scout::NoteHostWrite(address, bytes);
+		if (Scout::Running()) Scout::NoteHostWrite(address, bytes, false, /*copy=*/true);
 	};
 	// Which destination pages differ: compared on helper threads too when the copy is large (the 4 MiB copy the culling
 	// chain makes every frame, on the frame's critical path: 0.39 ms on this thread alone, 0.24 ms shared at Latria).
@@ -3357,6 +4001,12 @@ void BufferCache::CopyGuestMemory(uint64_t dst_vaddr, uint64_t src_vaddr, uint64
 		at += bytes;
 	}
 	write();
+}
+
+// (The guarded write's own fault path, TouchForWrite, marked the pages it found clean CPU-dirty, which moved their
+// epochs; pages CPU-dirty already change no state: their epochs move here, as CopyGuestMemory's NoteHostWrite.)
+void BufferCache::NoteGuardedCopyWrite(uint64_t vaddr, uint64_t size) {
+	m_memory_tracker.NoteHostWrite(vaddr, size);
 }
 
 bool BufferCache::IsRegionRegistered(uint64_t vaddr, uint64_t size) {
@@ -3465,6 +4115,8 @@ void BufferCache::RetireStaleBuffers(uint64_t tick) {
 void BufferCache::EraseRetired() {
 	std::erase_if(m_retired, [&](const auto& retired) {
 		if (!Spec::PacketsPassed(retired.second)) return false;
+		// (A weave worker inside a draw may have found it before it was unregistered: kept until that draw ends.)
+		if (Weave::Active() && Weave::HoldsSlot(Weave::Slot::Buffer, retired.first.index)) return false;
 		// (A defragmentation move's new buffer destroyed before its pass ended: the pass frees the moved allocation, or,
 		// ending on the worker thread, Defragment once it ended. Defragment.)
 		for (const auto& move: m_defrag_moves) {
@@ -3792,6 +4444,19 @@ bool BufferCache::TakeRegistrationSpans(std::vector<GuestRange>& spans) {
 	spans.insert(spans.end(), m_registration_spans.begin(), m_registration_spans.end());
 	m_registration_spans.clear();
 	return !std::exchange(m_registration_spans_lost, false);
+}
+
+uint32_t BufferCache::RegisteredOverSince(uint64_t epoch, uint64_t vaddr, uint64_t size) const {
+	// (Each epoch after `epoch` is one change, read newest first; a slot holding another epoch is a change the log
+	// never held, one made before the weave was enabled.)
+	const auto now = m_registration_epoch.load(std::memory_order_relaxed);
+	if (epoch > now || now - epoch > RegistrationLog) return 2;
+	for (auto at = now; at > epoch; --at) {
+		const auto& logged = g_registration_log[at % RegistrationLog];
+		if (logged.epoch != at) return 2;
+		if (logged.address < vaddr + size && vaddr < logged.address + logged.size) return 1;
+	}
+	return 0;
 }
 
 void BufferCache::SynchronizeRegionRequest(SyncRegionRequest& request) {

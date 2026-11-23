@@ -651,6 +651,12 @@ void TestFatalPaths() {
 
 } // namespace
 
+// KYTY_SPECULATE's mode, which pageManager.cpp reads (ProtectAsyncOn); speculation.cpp, which defines it, is not
+// linked here. Mode 0. (C linkage, as speculation.cpp defines it.)
+extern "C" {
+volatile std::atomic_uint32_t kyty_local_speculate_mode {0};
+}
+
 namespace Libs::LibKernel::Memory {
 
 bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size,
@@ -659,6 +665,11 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size,
 }
 
 bool RestoreGuestWritable(uint64_t /*vaddr*/, uint64_t /*size*/) {
+  return false;
+}
+
+// (The guest's own protection, which the read guard's page lift restores: none here.)
+bool RestoreGuestProtection(uint64_t /*vaddr*/, uint64_t /*size*/) {
   return false;
 }
 

@@ -483,6 +483,9 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/resource-plan-serial.cpp"
 	"${KYTY_SOURCE_DIR}/local/jit-arena.h"
 	"${KYTY_SOURCE_DIR}/local/jit-arena.cpp"
+	"${KYTY_SOURCE_DIR}/local/weave.h"
+	"${KYTY_SOURCE_DIR}/local/weave-parcel.h"
+	"${KYTY_SOURCE_DIR}/local/weave.cpp"
 )
 list(REMOVE_DUPLICATES kyty_emulator_src)
 
@@ -929,9 +932,11 @@ if(LINUX)
 		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/speculation.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/commandScheduler.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/renderDraw.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/descriptors.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/textureCache.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/image.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/tiler.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
 		"${KYTY_SOURCE_DIR}/local/jit-arena.cpp"
@@ -939,6 +944,7 @@ if(LINUX)
 		"${KYTY_SOURCE_DIR}/loader/redZonePatcher.cpp"
 		"${KYTY_SOURCE_DIR}/local/local-platform.cpp"
 		"${KYTY_SOURCE_DIR}/local/static-seeds.cpp"
+		"${KYTY_SOURCE_DIR}/local/weave.cpp"
 		"${KYTY_SOURCE_DIR}/libs/libAudio2.cpp"
 		"${KYTY_SOURCE_DIR}/libs/libKernel.cpp"
 		"${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp"
