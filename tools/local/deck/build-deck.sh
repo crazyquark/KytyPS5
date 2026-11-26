@@ -4,8 +4,9 @@
 # (Ubuntu 26.04 in WSL matches it). Targets as build-linux.sh takes them (default kyty_emulator).
 # _Build/deck/translator-id: a hash of the shader translator's sources, which deckbench.py gives the emulator as
 # KYTY_PREFETCH_CACHE_BUILD: builds that leave the translator alone keep the Deck's cache of translated shaders.
-# The PGO profile: tools/pgo/kyty-deck.profdata (trained on a Steam Deck) where there is one, else kyty-linux.profdata
-# (a PC's); KYTY_DECK_PGO=<file> another, KYTY_DECK_PGO=none none; KYTY_DECK_BUILD_DIR another build directory.
+# The PGO profile: tools/pgo/kyty-deck.profdata (trained on a Steam Deck, LLVM 18's format) where there is one, else
+# kyty-linux.profdata (a PC's); KYTY_DECK_PGO=<file> another, KYTY_DECK_PGO=none none; KYTY_DECK_BUILD_DIR another build
+# directory.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/../../.." && pwd)"
 BUILD="${KYTY_DECK_BUILD_DIR:-$ROOT/_Build/deck}"

@@ -172,9 +172,8 @@ jobs:
 
   # The Steam Deck package (docs/STEAM-DECK.md): the Steam Deck build (KYTY_STEAM_DECK: the Deck's defaults, the keyboard
   # keys Steam's desktop layout sends left out; -march=znver2, the Deck's Zen 2 CPU) with run-deck.sh and the guides. Jobs
-  # of its own: a failure here leaves the Linux and Windows packages' release alone. PGO: the Linux profile, as
-  # build-deck.sh without the Deck's (tools/pgo/kyty-deck.profdata, trained on a Deck, is written by LLVM 19+: this
-  # runner's clang 18 cannot read it).
+  # of its own: a failure here leaves the Linux and Windows packages' release alone. PGO: the Deck's profile
+  # (tools/pgo/kyty-deck.profdata, trained on a Deck, LLVM 18 format: this runner's clang 18 reads it), as build-deck.sh.
   steamdeck:
     name: Build (Steam Deck)
     runs-on: ubuntu-24.04
@@ -211,7 +210,7 @@ jobs:
         env:
           KYTY_MARCH: znver2
           KYTY_BUILD_DIR: _Build/deck
-          KYTY_CMAKE_ARGS: -DKYTY_STEAM_DECK=ON -DKYTY_BUILD_LINUX_LAUNCHER=OFF -DKYTY_PGO_USE=${{ github.workspace }}/tools/pgo/kyty-linux.profdata
+          KYTY_CMAKE_ARGS: -DKYTY_STEAM_DECK=ON -DKYTY_BUILD_LINUX_LAUNCHER=OFF -DKYTY_PGO_USE=${{ github.workspace }}/tools/pgo/kyty-deck.profdata
         run: |
           ./build-linux.sh kyty_emulator
           ./build-linux.sh kyty_shader_precompile
